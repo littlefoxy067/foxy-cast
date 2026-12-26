@@ -7,7 +7,9 @@ same `foxy-cast.apk` on the phone and on the TV box.
 - **Phone:** open FoxyCast → **🔍 Find TV on WiFi** (or type the TV IP) →
   **📱 Share my screen** → allow screen capture.
 
-Phone screen appears on the TV. Tap **Stop** on either side to end.
+Phone screen appears on the TV, and phone media audio plays on the TV
+(phone muted by default — **Phone sound** button toggles audio on both).
+Tap **Stop** on either side to end.
 
 ## How it works
 
@@ -15,11 +17,13 @@ Phone screen appears on the TV. Tap **Stop** on either side to end.
 Phone (sender)                                    TV box (receiver)
 MediaProjection → VirtualDisplay                  TCP :48765
   → hardware H.264 encoder (480p, adaptive 0.5-2 Mbps)  ──▶  → hardware H.264 decoder
-  → TCP, no cloud, local WiFi only                  → SurfaceView, render immediately
+AudioPlaybackCapture (media/game, Android 10+)              → SurfaceView, render immediately
+  → IMA-ADPCM 48kHz stereo (~384 kbps) interleaved    ──▶  → AudioTrack on TV
+  → TCP, no cloud, local WiFi only
 ```
 
 - Discovery: UDP broadcast on port 48766, with manual IP entry as fallback.
-- Package `com.litfoxy.cast` · version 1.1 (2) · minSdk 23 · targetSdk 34.
+- Package `com.litfoxy.cast` · version 1.2 (3) · minSdk 23 · targetSdk 34.
   Built for old/spoofed Android TV boxes (e.g. MXQ-style) and modern phones.
 - Debug-signed for sideloading, not Play Store.
 
@@ -32,7 +36,13 @@ MediaProjection → VirtualDisplay                  TCP :48765
 
 ## Limits (v1)
 
-- Video only — no audio yet.
+- Audio (v1.2): phone media/game audio → TV speakers, phone media stream
+  muted while sharing (toggle **Phone sound** for both; restored on Stop).
+  Needs Android 10+ on the phone + RECORD_AUDIO permission (never the mic);
+  denied/older phone = video-only. Apps that opt out of playback capture
+  (some DRM/music apps) stay silent on TV by Android design — if the TV is
+  silent and phone muted, toggle Phone sound ON (a few ROMs capture post-mute).
+  Old (v1.1) TV receiver still gets video; update TV for audio.
 - 480p default + adaptive bitrate for weak TV boxes/WiFi. Auto-reconnect
   if the TV decoder or WiFi hiccups; keepalive ping/ack both ways.
 - DRM apps (Netflix etc.) show black — Android blocks capture, same as Miracast.

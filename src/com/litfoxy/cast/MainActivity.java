@@ -4,11 +4,18 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
+import android.content.pm.PackageManager;
 import android.graphics.Point;
 import android.hardware.display.DisplayManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.hardware.display.VirtualDisplay;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioPlaybackCaptureConfiguration;
+import android.media.AudioRecord;
+import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
@@ -19,6 +26,7 @@ import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
+import android.os.Process;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.Surface;
@@ -49,6 +57,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import java.util.Enumeration;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -64,6 +73,11 @@ public class MainActivity extends Activity {
     static final int UDP_PORT = 48766;
     static final int MAGIC = 0x464F5859; // "FOXY"
     static final String MIME = MediaFormat.MIMETYPE_VIDEO_AVC;
+    // v1.2 audio: phone media/game audio -> TV, IMA-ADPCM 48kHz stereo
+    // (~384 kbps, 20ms packets, each packet resyncs decoder state).
+    static final int AUDIO_FLAG = 0x40000000;
+    static final int AUDIO_RATE = 48000;
+    static final int AUDIO_FRAMES = 960; // 20ms at 48kHz
     // Update feed: version.json in the repo root, APK as a release asset.
     // NOTE: repo/release must be publicly readable for the app to fetch it
     // without a GitHub login. Android still asks the user to tap Install.
@@ -74,7 +88,7 @@ public class MainActivity extends Activity {
     private EditText ipField;
     private SurfaceView surfaceView;
     private LinearLayout menu;
-    private Button receiveBtn, shareBtn, stopBtn, updateBtn;
+    private Button receiveBtn, shareBtn, stopBtn, updateBtn, phoneSoundBtn;
     private volatile String updateApkUrl;
     private volatile String updateVersionName;
     private volatile boolean userStopping = false;
@@ -87,6 +101,19 @@ public class MainActivity extends Activity {
     private Socket socket;
     private ServerSocket serverSocket;
     private DatagramSocket discoverySocket;
+
+    private volatile boolean phoneSoundOff = true; // TV only by default
+    private volatile boolean audioCaptureActive = false;
+    private volatile int receiverVersion = 0;
+    private AudioRecord audioRecord;
+    private Thread audioThread;
+    private volatile boolean audioRunning = false;
+    private final ArrayBlockingQueue<byte[]> audioQueue = new ArrayBlockingQueue<>(50);
+    private boolean wasMusicMuted = false;
+    private boolean weMutedMusic = false;
+    private AudioTrack audioTrack;
+    private final ArrayBlockingQueue<byte[]> tvAudioQueue = new ArrayBlockingQueue<>(50);
+    private volatile boolean tvAudioAlive = false;
 
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
@@ -166,6 +193,14 @@ public class MainActivity extends Activity {
         shareBtn = makeButton("📱  Share my screen");
         shareBtn.setOnClickListener(v -> requestShare());
         menu.addView(shareBtn);
+
+        phoneSoundBtn = makeButton(phoneSoundLabel());
+        phoneSoundBtn.setOnClickListener(v -> {
+            phoneSoundOff = !phoneSoundOff;
+            phoneSoundBtn.setText(phoneSoundLabel());
+            if (phoneSoundOff) applyPhoneMute(); else restorePhoneMute();
+        });
+        menu.addView(phoneSoundBtn);
 
         stopBtn = makeButton("⏹  Stop");
         stopBtn.setVisibility(View.GONE);
@@ -358,6 +393,10 @@ public class MainActivity extends Activity {
         b.setLayoutParams(lp);
         return b;
     }
+    private String phoneSoundLabel() {
+        return phoneSoundOff ? "🔇  Phone sound OFF — audio on TV"
+                             : "🔊  Phone sound ON — audio on both";
+    }
     private void setStatus(final String s) {
         runOnUiThread(() -> status.setText(s));
     }
@@ -521,7 +560,7 @@ public class MainActivity extends Activity {
         int version = in.readInt();
         final int w = in.readInt();
         final int h = in.readInt();
-        if ((version != 1 && version != 2) || w < 16 || h < 16 || w > 3840 || h > 3840)
+        if ((version < 1 || version > 3) || w < 16 || h < 16 || w > 3840 || h > 3840)
             throw new Exception("Bad stream header");
 
         // Ack keepalive: tell the phone every second that the TV is alive.
@@ -529,6 +568,8 @@ public class MainActivity extends Activity {
         Thread ackThread = new Thread(() -> {
             try {
                 java.io.OutputStream os = s.getOutputStream();
+                os.write('3'); // announce audio-capable receiver (v1.2+)
+                os.flush();
                 while (ackAlive[0] && running) {
                     os.write('K');
                     os.flush();
@@ -596,6 +637,7 @@ public class MainActivity extends Activity {
             decoder.configure(fmt, surface, null, 0);
             decoder.start();
             setStatus("Receiving " + w + "x" + h + " 🦊");
+            startTvAudio();
 
             // Drain decoded frames on their own thread so the decoder never
             // stalls waiting for the network reader (old freeze/hang cause).
@@ -624,6 +666,15 @@ public class MainActivity extends Activity {
                     if (len < 0 || len > 4 * 1024 * 1024) throw new Exception("Bad frame size " + len);
                     if (frame.length < len) frame = new byte[len];
                     in.readFully(frame, 0, len);
+                    if ((flags & AUDIO_FLAG) != 0) {
+                        byte[] pkt = new byte[len];
+                        System.arraycopy(frame, 0, pkt, 0, len);
+                        if (!tvAudioQueue.offer(pkt)) {
+                            tvAudioQueue.poll(); // drop oldest, stay live
+                            tvAudioQueue.offer(pkt);
+                        }
+                        continue;
+                    }
 
                     boolean isKey = (flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
                     boolean isConfig = (flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
@@ -649,10 +700,65 @@ public class MainActivity extends Activity {
                 }
             } finally {
                 drainAlive[0] = false;
+                stopTvAudio();
             }
         } finally {
             ackAlive[0] = false;
         }
+    }
+
+    // ------------------------------------------------------------- TV audio out
+    private void startTvAudio() {
+        stopTvAudio();
+        try {
+            int minBuf = AudioTrack.getMinBufferSize(AUDIO_RATE,
+                    AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+            audioTrack = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(AUDIO_RATE)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .build())
+                    .setBufferSizeInBytes(Math.max(minBuf * 2, 16384))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build();
+            audioTrack.play();
+            tvAudioQueue.clear();
+            tvAudioAlive = true;
+            final AudioTrack track = audioTrack;
+            Thread t = new Thread(() -> {
+                boolean first = true;
+                while (tvAudioAlive) {
+                    try {
+                        byte[] pkt = tvAudioQueue.poll(200,
+                                java.util.concurrent.TimeUnit.MILLISECONDS);
+                        if (pkt == null) continue;
+                        if (tvAudioQueue.size() > 25) { // >500ms behind: resync
+                            tvAudioQueue.clear();
+                            continue;
+                        }
+                        if (first) { Thread.sleep(100); first = false; } // jitter/sync cushion
+                        byte[] pcm = decodeAdpcmPacket(pkt);
+                        if (pcm != null) track.write(pcm, 0, pcm.length);
+                    } catch (Exception e) { break; }
+                }
+            });
+            t.setDaemon(true);
+            t.start();
+        } catch (Exception e) {
+            audioTrack = null; // video-only fallback, never kill the stream
+        }
+    }
+    private void stopTvAudio() {
+        tvAudioAlive = false;
+        tvAudioQueue.clear();
+        try { if (audioTrack != null) { audioTrack.stop(); audioTrack.release(); } }
+        catch (Exception ignored) {}
+        audioTrack = null;
     }
 
     private void releaseDecoder() {
@@ -669,6 +775,26 @@ public class MainActivity extends Activity {
             try { requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 7); }
             catch (Exception ignored) {}
         }
+        if (Build.VERSION.SDK_INT >= 29
+                && checkSelfPermission("android.permission.RECORD_AUDIO")
+                        != PackageManager.PERMISSION_GRANTED) {
+            // Needed by AudioPlaybackCapture (not the microphone). If denied
+            // we still share video-only.
+            try {
+                requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 43);
+                return;
+            } catch (Exception ignored) {}
+        }
+        launchCaptureIntent();
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode,
+            String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 43) launchCaptureIntent(); // granted or not: share anyway
+    }
+
+    private void launchCaptureIntent() {
         MediaProjectionManager mpm =
                 (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         if (mpm == null) { setStatus("Screen capture not supported on this device."); return; }
@@ -700,6 +826,8 @@ public class MainActivity extends Activity {
                     stopAll("Screen capture stopped by Android. Tap Share to start again.");
             }
         }, null);
+
+        startAudioCapture(); // media audio -> TV; silent fallback to video-only
 
         DisplayMetrics dm = getResources().getDisplayMetrics();
         pendingDpi = dm.densityDpi;
@@ -820,12 +948,20 @@ public class MainActivity extends Activity {
         socket.connect(new java.net.InetSocketAddress(pendingIp, TCP_PORT), 6000);
         final Socket sock = socket;
         lastAckMs = System.currentTimeMillis();
+        receiverVersion = 0;
+        audioQueue.clear(); // no stale audio after reconnect/resize
         // TV ack reader: silence for 8s means the link is dead -> reconnect.
+        // A '3' byte means the TV can receive audio (v1.2+); old TVs get
+        // video only, exactly like v1.1.
         Thread ackReader = new Thread(() -> {
             try {
                 InputStream in = sock.getInputStream();
                 byte[] b = new byte[64];
-                while (in.read(b) > 0) lastAckMs = System.currentTimeMillis();
+                int n;
+                while ((n = in.read(b)) > 0) {
+                    lastAckMs = System.currentTimeMillis();
+                    for (int i = 0; i < n; i++) if (b[i] == '3') receiverVersion = 3;
+                }
             } catch (Exception ignored) {}
         });
         ackReader.setDaemon(true);
@@ -879,7 +1015,11 @@ public class MainActivity extends Activity {
         if (oldEncoder != null && oldEncoder != encoder) {
             try { oldEncoder.stop(); oldEncoder.release(); } catch (Exception ignored) {}
         }
-        setStatus("Sharing " + pendingW + "x" + pendingH + " to " + pendingIp + " 🦊\nTap Stop to end.");
+        setStatus("Sharing " + pendingW + "x" + pendingH + " to " + pendingIp + " 🦊\n"
+                + (audioCaptureActive
+                    ? (phoneSoundOff ? "Audio on TV, phone muted. " : "Audio on TV + phone. ")
+                    : "Video only (audio capture unavailable). ")
+                + "Tap Stop to end.");
 
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         byte[] chunk = new byte[256 * 1024];
@@ -888,6 +1028,7 @@ public class MainActivity extends Activity {
         long lastAdjustMs = lastSentMs;
         double writeEmaMs = 0;
         while (running) {
+            drainAudio(out);
             if (resizeRequested) {
                 resizeRequested = false;
                 pendingW = resizeW;
@@ -963,7 +1104,199 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
+    // ------------------------------------------------------------- phone audio capture
+    /** Capture other apps' media/game audio (Android 10+). Any failure =
+     *  video-only share, phone sound untouched. Apps that opt out of
+     *  playback capture (some DRM/music apps) produce silence by design. */
+    private void startAudioCapture() {
+        audioCaptureActive = false;
+        if (Build.VERSION.SDK_INT < 29 || projection == null) return;
+        if (checkSelfPermission("android.permission.RECORD_AUDIO")
+                != PackageManager.PERMISSION_GRANTED) return;
+        try {
+            AudioPlaybackCaptureConfiguration cfg =
+                    new AudioPlaybackCaptureConfiguration.Builder(projection)
+                            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                            .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                            .excludeUid(Process.myUid())
+                            .build();
+            int minBuf = AudioRecord.getMinBufferSize(AUDIO_RATE,
+                    AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+            audioRecord = new AudioRecord.Builder()
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(AUDIO_RATE)
+                            .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                            .build())
+                    .setBufferSizeInBytes(Math.max(minBuf * 2, AUDIO_FRAMES * 4 * 4))
+                    .setAudioPlaybackCaptureConfig(cfg)
+                    .build();
+            if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED)
+                throw new Exception("AudioRecord not initialized");
+            audioRecord.startRecording();
+            if (audioRecord.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING)
+                throw new Exception("AudioRecord not recording");
+            audioCaptureActive = true;
+            audioRunning = true;
+            audioQueue.clear();
+            audioThread = new Thread(() -> {
+                try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO); }
+                catch (Exception ignored) {}
+                byte[] pcm = new byte[AUDIO_FRAMES * 4];
+                AdpcmState left = new AdpcmState(), right = new AdpcmState();
+                while (audioRunning) {
+                    int filled = 0;
+                    while (filled < pcm.length && audioRunning) {
+                        int n = audioRecord.read(pcm, filled, pcm.length - filled);
+                        if (n <= 0) break;
+                        filled += n;
+                    }
+                    if (filled < pcm.length) {
+                        if (audioRunning) {
+                            try { Thread.sleep(20); } catch (Exception ignored) {}
+                            continue;
+                        }
+                        break;
+                    }
+                    byte[] pkt = encodeAdpcmPacket(pcm, left, right);
+                    if (!audioQueue.offer(pkt)) {
+                        audioQueue.poll(); // drop oldest, stay live/synced
+                        audioQueue.offer(pkt);
+                    }
+                }
+            });
+            audioThread.setDaemon(true);
+            audioThread.start();
+            applyPhoneMute();
+        } catch (Exception e) {
+            audioCaptureActive = false;
+            audioRunning = false;
+            try { if (audioRecord != null) audioRecord.release(); } catch (Exception ignored) {}
+            audioRecord = null;
+        }
+    }
+    private void stopAudioCapture() {
+        audioRunning = false;
+        audioCaptureActive = false;
+        try { if (audioRecord != null) { audioRecord.stop(); audioRecord.release(); } }
+        catch (Exception ignored) {}
+        audioRecord = null;
+        audioQueue.clear();
+        restorePhoneMute();
+    }
+    /** Mute phone media stream so sound comes from the TV only. Stream-mute
+     *  (not volume 0); restored on stop/toggle. Note: a few OEM ROMs capture
+     *  post-mute silence — the Phone sound toggle is the escape hatch. */
+    private void applyPhoneMute() {
+        if (!phoneSoundOff || !audioCaptureActive || weMutedMusic) return;
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            wasMusicMuted = am.isStreamMute(AudioManager.STREAM_MUSIC);
+            if (!wasMusicMuted)
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                        AudioManager.ADJUST_MUTE, 0);
+            weMutedMusic = true;
+        } catch (Exception ignored) {}
+    }
+    private void restorePhoneMute() {
+        if (!weMutedMusic) return;
+        weMutedMusic = false;
+        if (wasMusicMuted) return;
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am != null)
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                        AudioManager.ADJUST_UNMUTE, 0);
+        } catch (Exception ignored) {}
+    }
+    /** Interleave queued audio packets into the video stream (same socket,
+     *  written only from the sender thread). Old receiver = drop audio. */
+    private void drainAudio(DataOutputStream out) throws Exception {
+        if (receiverVersion < 3) { audioQueue.clear(); return; }
+        byte[] pkt;
+        int sent = 0;
+        while (sent < 10 && (pkt = audioQueue.poll()) != null) {
+            out.writeInt(pkt.length);
+            out.writeInt(AUDIO_FLAG);
+            out.writeLong(System.nanoTime() / 1000);
+            out.write(pkt);
+            sent++;
+        }
+        if (sent > 0) out.flush();
+    }
+
+    // ------------------------------------------------------------- IMA-ADPCM codec
+    static final int[] ADPCM_STEP = {
+        7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,
+        73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,
+        449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,
+        2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,
+        7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,
+        24623,27086,29794,32767};
+    static final int[] ADPCM_INDEX = {-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8};
+    static class AdpcmState { int pred = 0, idx = 0; }
+    private static int clamp16(int v) { return Math.max(-32768, Math.min(32767, v)); }
+    private static int adpcmEncode(AdpcmState st, int sample) {
+        int diff = sample - st.pred;
+        int code = diff < 0 ? 8 : 0;
+        diff = Math.abs(diff);
+        int step = ADPCM_STEP[st.idx];
+        if (diff >= step) { code |= 4; diff -= step; }
+        if (diff >= step >> 1) { code |= 2; diff -= step >> 1; }
+        if (diff >= step >> 2) { code |= 1; }
+        int diffq = step >> 3;
+        if ((code & 4) != 0) diffq += step;
+        if ((code & 2) != 0) diffq += step >> 1;
+        if ((code & 1) != 0) diffq += step >> 2;
+        st.pred = clamp16(st.pred + ((code & 8) != 0 ? -diffq : diffq));
+        st.idx = Math.max(0, Math.min(88, st.idx + ADPCM_INDEX[code]));
+        return code;
+    }
+    private static int adpcmDecode(AdpcmState st, int code) {
+        int step = ADPCM_STEP[st.idx];
+        int diffq = step >> 3;
+        if ((code & 4) != 0) diffq += step;
+        if ((code & 2) != 0) diffq += step >> 1;
+        if ((code & 1) != 0) diffq += step >> 2;
+        st.pred = clamp16(st.pred + ((code & 8) != 0 ? -diffq : diffq));
+        st.idx = Math.max(0, Math.min(88, st.idx + ADPCM_INDEX[code]));
+        return st.pred;
+    }
+    /** Packet: [predL:2][idxL:1][predR:2][idxR:1][nibbles L|R per frame] */
+    private static byte[] encodeAdpcmPacket(byte[] pcm, AdpcmState left, AdpcmState right) {
+        int frames = pcm.length / 4;
+        byte[] pkt = new byte[6 + frames];
+        pkt[0] = (byte) (left.pred >> 8); pkt[1] = (byte) left.pred; pkt[2] = (byte) left.idx;
+        pkt[3] = (byte) (right.pred >> 8); pkt[4] = (byte) right.pred; pkt[5] = (byte) right.idx;
+        for (int i = 0; i < frames; i++) {
+            int l = (short) ((pcm[i * 4] & 0xFF) | (pcm[i * 4 + 1] << 8));
+            int r = (short) ((pcm[i * 4 + 2] & 0xFF) | (pcm[i * 4 + 3] << 8));
+            pkt[6 + i] = (byte) ((adpcmEncode(left, l) << 4) | adpcmEncode(right, r));
+        }
+        return pkt;
+    }
+    private static byte[] decodeAdpcmPacket(byte[] pkt) {
+        if (pkt == null || pkt.length < 7) return null;
+        AdpcmState left = new AdpcmState(), right = new AdpcmState();
+        left.pred = (short) (((pkt[0] & 0xFF) << 8) | (pkt[1] & 0xFF));
+        left.idx = Math.max(0, Math.min(88, pkt[2] & 0xFF));
+        right.pred = (short) (((pkt[3] & 0xFF) << 8) | (pkt[4] & 0xFF));
+        right.idx = Math.max(0, Math.min(88, pkt[5] & 0xFF));
+        int frames = pkt.length - 6;
+        byte[] pcm = new byte[frames * 4];
+        for (int i = 0; i < frames; i++) {
+            int l = adpcmDecode(left, (pkt[6 + i] >> 4) & 0xF);
+            int r = adpcmDecode(right, pkt[6 + i] & 0xF);
+            pcm[i * 4] = (byte) l; pcm[i * 4 + 1] = (byte) (l >> 8);
+            pcm[i * 4 + 2] = (byte) r; pcm[i * 4 + 3] = (byte) (r >> 8);
+        }
+        return pcm;
+    }
+
     private void stopSenderOnly() {
+        stopAudioCapture();
         unregisterRotationWatcher();
         try { if (virtualDisplay != null) virtualDisplay.release(); } catch (Exception ignored) {}
         virtualDisplay = null;

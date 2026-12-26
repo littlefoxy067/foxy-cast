@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.litfoxy.cast"
-    android:versionCode="2"
-    android:versionName="1.1">
+    android:versionCode="3"
+    android:versionName="1.2">
 
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="34" />
 
@@ -14,6 +14,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- AudioPlaybackCapture (media audio to TV) requires RECORD_AUDIO on
+         Android 10+. FoxyCast never uses the microphone. Denied = video-only. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <!-- In-app updater: download new APK and hand it to the installer.
          Android still asks the user to tap Install; no silent installs. -->
@@ -22,6 +25,8 @@
     <!-- Phone AND TV box: neither touchscreen nor leanback required -->
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
+    <!-- RECORD_AUDIO implies microphone; TV box has none and must install. -->
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <application
         android:label="FoxyCast"
