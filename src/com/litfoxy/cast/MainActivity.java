@@ -4,6 +4,8 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.content.pm.PackageManager;
 import android.graphics.Point;
 import android.hardware.display.DisplayManager;
@@ -40,6 +42,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.io.BufferedInputStream;
@@ -84,14 +87,13 @@ public class MainActivity extends Activity {
     // Update feed: version.json in the repo root, APK as a release asset.
     // NOTE: repo/release must be publicly readable for the app to fetch it
     // without a GitHub login. Android still asks the user to tap Install.
-    static final String UPDATE_JSON_URL =
-            "https://raw.githubusercontent.com/littlefoxy067/foxy-cast/main/version.json";
+    static final String UPDATE_JSON_URL = Flavor.UPDATE_JSON_URL;
 
     private TextView status;
     private EditText ipField;
     private SurfaceView surfaceView;
     private LinearLayout menu;
-    private Button receiveBtn, shareBtn, stopBtn, updateBtn, phoneSoundBtn;
+    private Button receiveBtn, shareBtn, stopBtn, updateBtn, phoneSoundBtn, tvStopBtn;
     private TextView cursorView, touchpad;
     private volatile float cursorX = 0.5f, cursorY = 0.5f; // normalized 0..1
     private volatile boolean receiving = false;
@@ -145,107 +147,114 @@ public class MainActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.parseColor("#070B18"));
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{Color.parseColor("#070B18"), Color.parseColor("#0B1230"),
+                        Color.parseColor("#160E2E")});
+        root.setBackground(bg);
 
         surfaceView = new SurfaceView(this);
         surfaceView.setVisibility(View.GONE);
-        surfaceView.setFocusable(true);
-        surfaceView.setOnLongClickListener(v -> {
-            // Long-press TV screen to bring back menu / Stop button.
-            menu.setVisibility(menu.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
-            return true;
-        });
-        installTvMouse();
+        // Touch fix: surface must not steal focus/touch from menu buttons.
+        surfaceView.setFocusable(false);
+        surfaceView.setFocusableInTouchMode(false);
+        if (Flavor.IS_TV) installTvMouse();
         root.addView(surfaceView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
         cursorView = new TextView(this);
         cursorView.setText("➤");
-        cursorView.setTextColor(Color.WHITE);
+        cursorView.setTextColor(Color.parseColor("#FF7A1A"));
         cursorView.setTextSize(28);
         cursorView.setShadowLayer(6, 2, 2, Color.BLACK);
         cursorView.setVisibility(View.GONE);
+        cursorView.setClickable(false);
+        cursorView.setFocusable(false);
         root.addView(cursorView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT));
 
         menu = new LinearLayout(this);
         menu.setOrientation(LinearLayout.VERTICAL);
         menu.setGravity(Gravity.CENTER_HORIZONTAL);
-        int pad = dp(28);
+        int pad = dp(Flavor.IS_TV ? 36 : 24);
         menu.setPadding(pad, pad, pad, pad);
+        // Foxy glass card: dark translucent, cyan edge, soft corners.
+        menu.setBackground(glass(Color.argb(190, 13, 22, 45),
+                Color.argb(120, 34, 211, 238), dp(28), dp(1)));
 
         TextView title = new TextView(this);
-        title.setText("🦊 FoxyCast");
+        title.setText(Flavor.IS_TV ? "🦊 FoxyCast TV" : "🦊 FoxyCast Phone");
         title.setTextColor(Color.parseColor("#FF7A1A"));
-        title.setTextSize(38);
+        title.setTextSize(Flavor.IS_TV ? 48 : 36);
         title.setGravity(Gravity.CENTER);
         menu.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("Fast screen sharing on your own WiFi\nSame app on phone + TV");
-        sub.setTextColor(Color.parseColor("#9FB3C8"));
+        sub.setText(Flavor.IS_TV ? "Receiver only — tap Receive, then share from FoxyCast Phone" : "Sender only — share this phone to FoxyCast TV");
+        sub.setTextColor(Color.parseColor("#22D3EE"));
         sub.setTextSize(16);
         sub.setGravity(Gravity.CENTER);
         sub.setPadding(0, dp(8), 0, dp(24));
         menu.addView(sub);
 
-        receiveBtn = makeButton("📺  Receive on this TV");
-        receiveBtn.setOnClickListener(v -> startReceiver());
-        menu.addView(receiveBtn);
+        if (Flavor.IS_TV) {
+            receiveBtn = makeButton("📺  Receive on this TV", true);
+            receiveBtn.setOnClickListener(v -> startReceiver());
+            menu.addView(receiveBtn);
+        }
 
-        TextView or = new TextView(this);
-        or.setText("— or share from this device —");
-        or.setTextColor(Color.parseColor("#5B7186"));
-        or.setGravity(Gravity.CENTER);
-        or.setPadding(0, dp(18), 0, dp(10));
-        menu.addView(or);
+        if (!Flavor.IS_TV) {
+            ipField = new EditText(this);
+            ipField.setHint("TV IP address");
+            ipField.setText("192.168.100.3");
+            ipField.setTextColor(Color.WHITE);
+            ipField.setHintTextColor(Color.parseColor("#5B7186"));
+            ipField.setGravity(Gravity.CENTER);
+            ipField.setTextSize(20);
+            ipField.setSingleLine(true);
+            ipField.setBackground(glass(Color.argb(160, 7, 11, 24),
+                    Color.argb(140, 34, 211, 238), dp(16), dp(1)));
+            ipField.setPadding(dp(16), dp(14), dp(16), dp(14));
+            menu.addView(ipField, matchWrap());
 
-        ipField = new EditText(this);
-        ipField.setHint("TV IP address");
-        ipField.setText("192.168.100.3");
-        ipField.setTextColor(Color.WHITE);
-        ipField.setHintTextColor(Color.parseColor("#5B7186"));
-        ipField.setGravity(Gravity.CENTER);
-        ipField.setTextSize(20);
-        ipField.setSingleLine(true);
-        menu.addView(ipField, matchWrap());
+            Button discoverBtn = makeButton("🔍  Find TV on WiFi");
+            discoverBtn.setOnClickListener(v -> discover());
+            menu.addView(discoverBtn);
 
-        Button discoverBtn = makeButton("🔍  Find TV on WiFi");
-        discoverBtn.setOnClickListener(v -> discover());
-        menu.addView(discoverBtn);
+            shareBtn = makeButton("📱  Share my screen", true);
+            shareBtn.setOnClickListener(v -> requestShare());
+            menu.addView(shareBtn);
 
-        shareBtn = makeButton("📱  Share my screen");
-        shareBtn.setOnClickListener(v -> requestShare());
-        menu.addView(shareBtn);
+            phoneSoundBtn = makeButton(phoneSoundLabel());
+            phoneSoundBtn.setOnClickListener(v -> {
+                phoneSoundOff = !phoneSoundOff;
+                phoneSoundBtn.setText(phoneSoundLabel());
+                if (phoneSoundOff) applyPhoneMute(); else restorePhoneMute();
+            });
+            menu.addView(phoneSoundBtn);
 
-        phoneSoundBtn = makeButton(phoneSoundLabel());
-        phoneSoundBtn.setOnClickListener(v -> {
-            phoneSoundOff = !phoneSoundOff;
-            phoneSoundBtn.setText(phoneSoundLabel());
-            if (phoneSoundOff) applyPhoneMute(); else restorePhoneMute();
-        });
-        menu.addView(phoneSoundBtn);
+            touchpad = new TextView(this);
+            touchpad.setText("🖱  Touchpad — drag to move TV cursor, tap to click phone");
+            touchpad.setTextColor(Color.parseColor("#9FB3C8"));
+            touchpad.setGravity(Gravity.CENTER);
+            touchpad.setBackground(glass(Color.argb(150, 14, 24, 48),
+                    Color.argb(110, 255, 122, 26), dp(20), dp(1)));
+            touchpad.setPadding(dp(12), dp(36), dp(12), dp(36));
+            touchpad.setLayoutParams(matchWrap());
+            installTouchpad();
+            menu.addView(touchpad);
 
-        touchpad = new TextView(this);
-        touchpad.setText("🖱  Touchpad — drag to move TV cursor, tap to click phone");
-        touchpad.setTextColor(Color.parseColor("#9FB3C8"));
-        touchpad.setGravity(Gravity.CENTER);
-        touchpad.setBackgroundColor(Color.parseColor("#0E1830"));
-        touchpad.setPadding(dp(12), dp(36), dp(12), dp(36));
-        touchpad.setLayoutParams(matchWrap());
-        installTouchpad();
-        menu.addView(touchpad);
-
-        Button remoteBtn = makeButton("🎮  Enable remote control (Accessibility)");
-        remoteBtn.setOnClickListener(v -> {
-            setStatus("Turn ON FoxyCast in Accessibility settings.\n"
-                    + "Needed only so TV remote/mouse can tap this phone. "
-                    + "Sharing works without it.");
-            try {
-                startActivity(new Intent(
-                        android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));
-            } catch (Throwable ignored) {}
-        });
-        menu.addView(remoteBtn);
+            Button remoteBtn = makeButton("🎮  Enable remote control (Accessibility)");
+            remoteBtn.setOnClickListener(v -> {
+                setStatus("Turn ON FoxyCast in Accessibility settings.\n"
+                        + "Needed only so TV remote/mouse can tap this phone. "
+                        + "Sharing works without it.");
+                try {
+                    startActivity(new Intent(
+                            android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                } catch (Throwable ignored) {}
+            });
+            menu.addView(remoteBtn);
+        }
 
         stopBtn = makeButton("⏹  Stop");
         stopBtn.setVisibility(View.GONE);
@@ -260,18 +269,41 @@ public class MainActivity extends Activity {
         menu.addView(updateBtn);
 
         status = new TextView(this);
-        status.setText("This device IP: " + localIp() + "\nOn the TV tap Receive, on the phone tap Share.");
+        status.setText("This device IP: " + localIp() + (Flavor.IS_TV ? "\nTap Receive, then share from your phone." : "\nTap Find TV, then Share my screen."));
         status.setTextColor(Color.parseColor("#22D3EE"));
         status.setTextSize(16);
         status.setGravity(Gravity.CENTER);
-        status.setPadding(0, dp(22), 0, 0);
+        status.setPadding(dp(16), dp(14), dp(16), dp(14));
+        status.setBackground(glass(Color.argb(140, 7, 11, 24),
+                Color.argb(90, 34, 211, 238), dp(18), dp(1)));
+        LinearLayout.LayoutParams statusLp = matchWrap();
+        statusLp.setMargins(0, dp(18), 0, 0);
+        status.setLayoutParams(statusLp);
         menu.addView(status);
 
-        FrameLayout.LayoutParams menuLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
-        root.addView(menu, menuLp);
+        // Scrollable menu: on phones the buttons used to overflow the
+        // screen and look like touch was turned off.
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        ScrollView.LayoutParams menuLp2 = new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT);
+        int m = dp(Flavor.IS_TV ? 48 : 16);
+        menuLp2.setMargins(m, m, m, m);
+        scroll.addView(menu, menuLp2);
+        root.addView(scroll, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        // Always-visible touchable Stop while receiving on TV.
+        tvStopBtn = makeButton("⏹ Stop");
+        tvStopBtn.setVisibility(View.GONE);
+        tvStopBtn.setOnClickListener(v -> stopAll("Stopped."));
+        FrameLayout.LayoutParams stopLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.END);
+        stopLp.setMargins(dp(12), dp(12), dp(12), dp(12));
+        root.addView(tvStopBtn, stopLp);
         setContentView(root);
-        receiveBtn.requestFocus();
+        if (Flavor.IS_TV && receiveBtn != null) receiveBtn.requestFocus();
+        else if (shareBtn != null) shareBtn.requestFocus();
         // Silent update check on launch; only surfaces if a newer build exists.
         new Thread(() -> {
             try { Thread.sleep(1200); } catch (Exception ignored) {}
@@ -383,7 +415,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     updateBtn.setEnabled(true);
                     Intent i = new Intent(Intent.ACTION_VIEW);
-                    i.setDataAndType(Uri.parse("content://com.litfoxy.cast.update/update.apk"),
+                    i.setDataAndType(Uri.parse("content://" + getPackageName() + ".update/update.apk"),
                             "application/vnd.android.package-archive");
                     i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                             | Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -431,13 +463,46 @@ public class MainActivity extends Activity {
         lp.setMargins(0, dp(6), 0, dp(6));
         return lp;
     }
-    private Button makeButton(String text) {
+    private GradientDrawable glass(int fill, int stroke, int radius, int strokeW) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(radius);
+        d.setStroke(strokeW, stroke);
+        return d;
+    }
+    private Button makeButton(String text) { return makeButton(text, false); }
+    private Button makeButton(String text, boolean primary) {
         Button b = new Button(this);
         b.setText(text);
-        b.setTextSize(20);
+        b.setTextSize(Flavor.IS_TV ? 24 : 19);
         b.setTextColor(Color.WHITE);
-        b.setBackgroundColor(Color.parseColor("#16233D"));
-        b.setPadding(dp(16), dp(16), dp(16), dp(16));
+        b.setAllCaps(false);
+        // Foxy glass: primary = orange fox gradient, others dark glass
+        // with cyan edge. Focused (TV remote) = bright orange border.
+        GradientDrawable normal;
+        if (primary) {
+            normal = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                    new int[]{Color.parseColor("#FF7A1A"), Color.parseColor("#FF3D68")});
+            normal.setCornerRadius(dp(18));
+            normal.setStroke(dp(1), Color.argb(160, 255, 190, 120));
+        } else {
+            normal = glass(Color.argb(170, 18, 32, 61),
+                    Color.argb(110, 34, 211, 238), dp(18), dp(1));
+        }
+        GradientDrawable focused = glass(Color.argb(220, 30, 45, 82),
+                Color.parseColor("#FF7A1A"), dp(18), dp(3));
+        if (primary) {
+            focused = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                    new int[]{Color.parseColor("#FF9A3D"), Color.parseColor("#FF5C85")});
+            focused.setCornerRadius(dp(18));
+            focused.setStroke(dp(3), Color.WHITE);
+        }
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused}, focused);
+        states.addState(new int[]{android.R.attr.state_pressed}, focused);
+        states.addState(new int[]{}, normal);
+        b.setBackground(states);
+        b.setPadding(dp(18), dp(Flavor.IS_TV ? 20 : 15), dp(18), dp(Flavor.IS_TV ? 20 : 15));
         b.setFocusable(true);
         LinearLayout.LayoutParams lp = matchWrap();
         b.setLayoutParams(lp);
@@ -455,12 +520,10 @@ public class MainActivity extends Activity {
             try {
                 View decor = getWindow().getDecorView();
                 if (on) {
+                    // Fullscreen video, but never hide navigation/touch UI.
                     decor.setSystemUiVisibility(
                             View.SYSTEM_UI_FLAG_FULLSCREEN
-                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                            | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                             | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                             | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
                 } else {
                     decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
@@ -473,8 +536,12 @@ public class MainActivity extends Activity {
         if (!receiving) setTvImmersive(false);
         runOnUiThread(() -> {
             stopBtn.setVisibility(busy ? View.VISIBLE : View.GONE);
-            receiveBtn.setEnabled(!busy);
-            shareBtn.setEnabled(!busy);
+            if (receiveBtn != null) receiveBtn.setEnabled(!busy);
+            if (shareBtn != null) shareBtn.setEnabled(!busy);
+            if (tvStopBtn != null) {
+                tvStopBtn.setVisibility(receiving ? View.VISIBLE : View.GONE);
+                if (receiving) tvStopBtn.bringToFront();
+            }
             surfaceView.setVisibility(receiving ? View.VISIBLE : View.GONE);
             if (receiving) menu.setVisibility(View.GONE);
             else menu.setVisibility(View.VISIBLE);
@@ -632,7 +699,12 @@ public class MainActivity extends Activity {
                 case MotionEvent.ACTION_UP: {
                     long dt = System.currentTimeMillis() - downMs[0];
                     float dist = Math.abs(nx - down[0]) + Math.abs(ny - down[1]);
-                    if (dist > 0.04f) {
+                    if (dt > 600 && dist <= 0.04f) {
+                        // Long-press TV screen: menu back (touch stays normal).
+                        menu.setVisibility(menu.getVisibility() == View.VISIBLE
+                                ? View.GONE : View.VISIBLE);
+                        if (tvStopBtn != null) tvStopBtn.bringToFront();
+                    } else if (dist > 0.04f) {
                         sendControlToPhone("SWIPE " + (int) (down[0] * 1000) + " "
                                 + (int) (down[1] * 1000) + " " + (int) (nx * 1000) + " "
                                 + (int) (ny * 1000) + " " + Math.max(120, Math.min(900, dt)));
@@ -674,6 +746,8 @@ public class MainActivity extends Activity {
         touchpad.setOnTouchListener((v, e) -> {
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
+                    if (v.getParent() != null)
+                        v.getParent().requestDisallowInterceptTouchEvent(true);
                     last[0] = e.getX(); last[1] = e.getY();
                     downMs[0] = System.currentTimeMillis(); moved[0] = 0;
                     queueCursor();
@@ -688,6 +762,8 @@ public class MainActivity extends Activity {
                     return true;
                 }
                 case MotionEvent.ACTION_UP:
+                    if (v.getParent() != null)
+                        v.getParent().requestDisallowInterceptTouchEvent(false);
                     if (moved[0] < 0.02f
                             && System.currentTimeMillis() - downMs[0] < 400) {
                         if (!RemoteService.tap((int) (cursorX * phoneRealW),
@@ -766,6 +842,14 @@ public class MainActivity extends Activity {
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
         if (!receiving || e.getAction() != KeyEvent.ACTION_DOWN)
             return super.dispatchKeyEvent(e);
+        if (menu.getVisibility() == View.VISIBLE) {
+            if (e.getKeyCode() == KeyEvent.KEYCODE_MENU
+                    || e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                menu.setVisibility(View.GONE);
+                return true;
+            }
+            return super.dispatchKeyEvent(e); // D-pad/touch menu normally
+        }
         float step = e.isShiftPressed() ? 0.12f : 0.045f;
         switch (e.getKeyCode()) {
             case KeyEvent.KEYCODE_DPAD_LEFT: moveCursor(-step, 0); syncCursorToPhone(); return true;
@@ -810,7 +894,7 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------- receiver (TV)
     private void startReceiver() {
-        if (running) return;
+        if (!Flavor.IS_TV || running) return;
         running = true;
         userStopping = false;
         acquireLocks();
@@ -897,41 +981,41 @@ public class MainActivity extends Activity {
                     viewW = (int) (w * scale);
                     viewH = (int) (h * scale);
                 }
-                SurfaceHolder holder = surfaceView.getHolder();
-                // Decoder buffer = stream size; the view scales it to fit.
-                // Old MXQ decoders crash if configured mid-resize, so wait
-                // for surfaceChanged / settle before configuring.
-                try { holder.setFixedSize(w, h); } catch (Throwable ignored) {}
-                holder.addCallback(new SurfaceHolder.Callback() {
-                    @Override public void surfaceCreated(SurfaceHolder hh) {
-                        synchronized (lock) { surfaceReady[0] = true; lock.notifyAll(); }
-                    }
-                    @Override public void surfaceChanged(SurfaceHolder hh, int f, int ww, int hh2) {
-                        synchronized (lock) { surfaceReady[0] = true; lock.notifyAll(); }
-                    }
-                    @Override public void surfaceDestroyed(SurfaceHolder hh) {}
-                });
+                // v1 known-good: no setFixedSize (added v1.3, suspect on
+                // MXQ), no accumulating holder callbacks. Just fit view.
                 FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                         viewW, viewH, Gravity.CENTER);
                 surfaceView.setLayoutParams(lp);
                 surfaceView.setVisibility(View.VISIBLE);
                 menu.setVisibility(View.GONE);
                 setTvImmersive(true);
-                if (holder.getSurface() != null && holder.getSurface().isValid()) {
-                    // Already valid: give the resize 350ms to settle, then go.
-                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                        synchronized (lock) { surfaceReady[0] = true; lock.notifyAll(); }
-                    }, 350);
-                }
+                synchronized (lock) { surfaceReady[0] = true; lock.notifyAll(); }
             });
             synchronized (lock) {
                 long deadline = System.currentTimeMillis() + 5000;
                 while (!surfaceReady[0] && System.currentTimeMillis() < deadline) lock.wait(200);
             }
+            // Let the surface resize settle before configuring the decoder;
+            // phone frames buffer in the socket meanwhile.
+            try { Thread.sleep(300); } catch (Exception ignored) {}
+            {
+                long deadline = System.currentTimeMillis() + 5000;
+                while (System.currentTimeMillis() < deadline) {
+                    Surface sf = surfaceView.getHolder().getSurface();
+                    if (sf != null && sf.isValid()) break;
+                    try { Thread.sleep(100); } catch (Exception ignored) {}
+                }
+            }
             Surface surface = surfaceView.getHolder().getSurface();
             if (surface == null || !surface.isValid()) throw new Exception("No display surface");
 
+            // v1 known-good decoder format (v1.3 removed these keys).
             MediaFormat fmt = MediaFormat.createVideoFormat(MIME, w, h);
+            fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024);
+            if (Build.VERSION.SDK_INT >= 30) {
+                try { fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1); }
+                catch (Throwable ignored) {}
+            }
             try {
                 decoder = MediaCodec.createDecoderByType(MIME);
                 decoder.configure(fmt, surface, null, 0);
@@ -1094,7 +1178,7 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------- sender (phone)
     private void requestShare() {
-        if (running) return;
+        if (Flavor.IS_TV || running) return;
         pendingIp = ipField.getText().toString().trim();
         if (pendingIp.isEmpty()) { setStatus("Type the TV IP first, or tap Find TV."); return; }
         if (Build.VERSION.SDK_INT >= 33) {
@@ -1153,7 +1237,6 @@ public class MainActivity extends Activity {
             }
         }, null);
 
-        startAudioCapture(); // media audio -> TV; silent fallback to video-only
 
         DisplayMetrics dm = getResources().getDisplayMetrics();
         phoneRealW = dm.widthPixels; phoneRealH = dm.heightPixels;
@@ -1172,13 +1255,17 @@ public class MainActivity extends Activity {
         worker.start();
     }
     private static int even(int v) { return Math.max(16, v & ~1); }
+    // H.264 macroblocks are 16px. v1 stream dims happened to be multiples
+    // of 16 (e.g. 576x1280) and worked; v1.1 480p gave e.g. 384x852,
+    // which weak MXQ decoders can mishandle (crop/pop/black). Align to 16.
+    private static int align16(int v) { return Math.max(16, (v / 16) * 16); }
 
     /** 480p stream size for a given phone orientation, aspect preserved. */
     private static int[] streamDims(int realW, int realH) {
         float scale = Math.min(854f / Math.max(realW, realH),
                 480f / Math.min(realW, realH));
         if (scale > 1f) scale = 1f;
-        return new int[]{even((int) (realW * scale)), even((int) (realH * scale))};
+        return new int[]{align16((int) (realW * scale)), align16((int) (realH * scale))};
     }
 
     /** Phone rotated while sharing (even with FoxyCast in background):
@@ -1321,21 +1408,15 @@ public class MainActivity extends Activity {
         out.writeInt(pendingH);
         out.flush();
 
-        int bitrate = 1_400_000;
+        int bitrate = 2_000_000; // fixed, v1-style (was 4Mbps at 720p)
         MediaFormat fmt = MediaFormat.createVideoFormat(MIME, pendingW, pendingH);
         fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
         fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
-        try {
-            fmt.setInteger(MediaFormat.KEY_BITRATE_MODE,
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
-        } catch (Exception ignored) {}
-        try {
-            fmt.setInteger(MediaFormat.KEY_PROFILE,
-                    MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
-        } catch (Exception ignored) {}
+        // v1 known-good: no forced Baseline profile / CBR mode. Some phone
+        // encoders + MXQ decoders dislike that combo; default profile worked.
         if (Build.VERSION.SDK_INT >= 30) {
             try { fmt.setInteger(MediaFormat.KEY_LATENCY, 1); } catch (Exception ignored) {}
             try { fmt.setInteger(MediaFormat.KEY_PRIORITY, 0); } catch (Exception ignored) {}
@@ -1361,6 +1442,8 @@ public class MainActivity extends Activity {
         if (oldEncoder != null && oldEncoder != encoder) {
             try { oldEncoder.stop(); oldEncoder.release(); } catch (Exception ignored) {}
         }
+        // Audio only after video capture is up; failure = video-only.
+        if (!audioCaptureActive) startAudioCapture();
         setStatus("Sharing " + pendingW + "x" + pendingH + " to " + pendingIp + " 🦊\n"
                 + (audioCaptureActive
                     ? (phoneSoundOff ? "Audio on TV, phone muted. " : "Audio on TV + phone. ")
@@ -1370,10 +1453,7 @@ public class MainActivity extends Activity {
 
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         byte[] chunk = new byte[256 * 1024];
-        boolean dropping = false;
         long lastSentMs = System.currentTimeMillis();
-        long lastAdjustMs = lastSentMs;
-        double writeEmaMs = 0;
         while (running) {
             drainControls(out);
             drainAudio(out);
@@ -1399,48 +1479,21 @@ public class MainActivity extends Activity {
             boolean isKey = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
             boolean isConfig = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
             ByteBuffer buf = encoder.getOutputBuffer(idx);
-            if (buf != null && info.size > 0 && (!dropping || isKey || isConfig)) {
+            if (buf != null && info.size > 0) {
                 buf.position(info.offset);
                 buf.limit(info.offset + info.size);
                 if (chunk.length < info.size) chunk = new byte[info.size];
                 buf.get(chunk, 0, info.size);
-                long t0 = System.currentTimeMillis();
                 out.writeInt(info.size);
                 out.writeInt(info.flags);
                 out.writeLong(info.presentationTimeUs);
                 out.write(chunk, 0, info.size);
                 out.flush();
-                long took = System.currentTimeMillis() - t0;
-                writeEmaMs = writeEmaMs == 0 ? took : writeEmaMs * 0.8 + took * 0.2;
                 lastSentMs = System.currentTimeMillis();
-                if (isKey) dropping = false;
-                if (took > 250) {
-                    // Link is behind: drop until next keyframe instead of
-                    // letting lag pile up into a hang.
-                    dropping = true;
-                    requestSyncFrame();
-                }
             }
             encoder.releaseOutputBuffer(idx, false);
             if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
 
-            // Adaptive bitrate every 2s based on how hard writes are pushing.
-            long now = System.currentTimeMillis();
-            if (now - lastAdjustMs > 2000) {
-                lastAdjustMs = now;
-                int next = bitrate;
-                if (writeEmaMs > 100 || dropping) next = Math.max(500_000, (int) (bitrate * 0.7));
-                else if (writeEmaMs < 25 && bitrate < 2_000_000) next = Math.min(2_000_000, (int) (bitrate * 1.15));
-                if (next != bitrate) {
-                    bitrate = next;
-                    try {
-                        android.os.Bundle b = new android.os.Bundle();
-                        b.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrate);
-                        encoder.setParameters(b);
-                    } catch (Exception ignored) {}
-                }
-                writeEmaMs = 0;
-            }
         }
     }
 

@@ -1,4 +1,6 @@
 build/
+build-phone/
+build-tv/
 *.apk
 *.idsig
 debug.keystore
