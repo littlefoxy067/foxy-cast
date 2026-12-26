@@ -1,4 +1,4 @@
-# FoxyCast 🦊 — Phone + TV (v2.4)
+# FoxyCast 🦊 — Phone + TV (v2.5)
 
 Fast screen sharing on your own WiFi. **Two simple apps, no modes:**
 
@@ -9,7 +9,7 @@ Fast screen sharing on your own WiFi. **Two simple apps, no modes:**
 1. TV: open **FoxyCast TV** → **📺 Receive on this TV**.
 2. Phone: open **FoxyCast Phone** → **🔍 Find TV** → **📱 Share my screen** → allow capture.
 3. Tap Share: FoxyCast asks for the Microphone permission first (Android requires it to capture other apps' media audio; the mic itself is never used). Denying it offers Settings or explicit video-only — never silent video-only.
-4. Phone screen + media audio play on TV. **Phone sound OFF** hard-mutes the phone (stream-mute + volume 0) as soon as audio is captured, or immediately if you toggle it off while sharing; on ROMs where muting also silences capture, the phone drops to minimum volume and TV audio is boosted instead. **Phone sound ON** = audio on both. Original phone volume/mute is restored on Stop.
+4. Phone screen + media audio play on TV. **Phone sound OFF** hard-mutes the phone (stream-mute + volume 0) as soon as audio is captured, only once capture is running and heard — never when capture failed; on ROMs where muting also silences capture, the phone drops to minimum volume and TV audio is boosted instead. **Phone sound ON** = audio on both. Original phone volume/mute is restored on Stop.
 5. Stop: tap **⏹ Stop** (always visible on TV while receiving), or Stop on phone.
 
 No touchpad, no remote-control, **no Accessibility permission** (removed in

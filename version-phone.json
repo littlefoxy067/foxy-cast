@@ -1,6 +1,6 @@
 {
-  "versionCode": 14,
-  "versionName": "2.4",
-  "apkUrl": "https://github.com/littlefoxy067/foxy-cast/releases/download/v2.4/foxy-cast-phone.apk",
-  "notes": "FoxyCast v2.4 — audio aligned to PhoneCast reference: mediaProjection-only foreground service (microphone FGS type removed), no excludeUid, raw PCM instead of ADPCM, foreground service up before getMediaProjection, exact audio error shown in status. TV: Test TV sound tone button."
+  "versionCode": 15,
+  "versionName": "2.5",
+  "apkUrl": "https://github.com/littlefoxy067/foxy-cast/releases/download/v2.5/foxy-cast-phone.apk",
+  "notes": "FoxyCast v2.5 \u2014 audio error now shows the phone's real Android version/SDK instead of bare 'Android <10'; phone is never muted unless audio capture is actually running and heard (capture failure = sound stays on phone, not muted)."
 }

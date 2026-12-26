@@ -231,9 +231,11 @@ public class MainActivity extends Activity {
                     muteKilledAudio = false;
                     lowVolumeFallback = false;
                     audioGain = 1;
-                    // OFF means OFF now, even if audio capture is
-                    // unavailable or nothing has been captured yet.
-                    if (running) applyPhoneMute();
+                    // Never mute unless audio capture is actually
+                    // running and heard: muting with no capture just
+                    // silences the phone with no sound on the TV.
+                    if (running && audioCaptureActive && audioHeard) applyPhoneMute();
+                    else if (running) setStatus("Phone sound OFF — phone will mute only once media audio is captured and going to the TV. Not muted yet.");
                     else setStatus("Phone sound OFF — phone will mute when sharing starts and audio is captured.");
                 } else restorePhoneMute();
             });
@@ -254,7 +256,10 @@ public class MainActivity extends Activity {
         menu.addView(updateBtn);
 
         status = new TextView(this);
-        status.setText("This device IP: " + localIp() + (Flavor.IS_TV ? "\nTap Receive, then share from your phone." : "\nTap Find TV, then Share my screen."));
+        status.setText("This device IP: " + localIp()
+                + (Flavor.IS_TV ? "\nTap Receive, then share from your phone."
+                        : "\nAndroid " + Build.VERSION.RELEASE + " (SDK "
+                          + Build.VERSION.SDK_INT + ")\nTap Find TV, then Share my screen."));
         status.setTextColor(Color.parseColor("#22D3EE"));
         status.setTextSize(16);
         status.setGravity(Gravity.CENTER);
@@ -1331,17 +1336,15 @@ public class MainActivity extends Activity {
         }
         // Audio only after video capture is up; failure = video-only.
         if (!audioCaptureActive) startAudioCapture();
-        if (!audioCaptureActive && phoneSoundOff) {
-            // No audio to capture, so nothing to protect: OFF mutes now.
-            applyPhoneMute();
-        }
+        // Capture failed: do NOT mute the phone. Sound stays on the
+        // phone (nowhere else for it to go) until capture works.
         setStatus("Sharing " + pendingW + "x" + pendingH + " to " + pendingIp + " 🦊\n"
                 + (audioCaptureActive
                     ? (phoneSoundOff
                         ? "Audio capturing — phone mutes as soon as media audio is captured, sound comes from the TV. "
                         : "Audio capturing — sound on phone and TV. ")
                     : "Video only (audio capture unavailable: " + audioError + "). "
-                      + (phoneSoundOff ? "Phone muted. " : ""))
+                      + "Phone NOT muted — sound stays on phone. ")
                 + "Tap Stop to end.");
 
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -1403,11 +1406,23 @@ public class MainActivity extends Activity {
      *  playback capture (some DRM/music apps) produce silence by design. */
     private void startAudioCapture() {
         audioCaptureActive = false;
-        if (Build.VERSION.SDK_INT < 29) { audioError = "Android <10"; return; }
-        if (projection == null) { audioError = "no projection"; return; }
+        // AudioPlaybackCapture exists from Android 10 = SDK 29.
+        // Report the phone's real version so a wrong gate is visible
+        // in a screenshot instead of a bare "Android <10".
+        if (Build.VERSION.SDK_INT < 29) {
+            audioError = "this phone reports Android " + Build.VERSION.RELEASE
+                    + " (SDK " + Build.VERSION.SDK_INT
+                    + "); playback capture needs Android 10+ (SDK 29+)";
+            android.util.Log.e("FoxyCast", "Audio capture unavailable: " + audioError);
+            return;
+        }
+        if (projection == null) { audioError = "no MediaProjection token (SDK "
+                + Build.VERSION.SDK_INT + ")"; return; }
         if (checkSelfPermission("android.permission.RECORD_AUDIO")
                 != PackageManager.PERMISSION_GRANTED) {
-            audioError = "RECORD_AUDIO not granted"; return;
+            audioError = "RECORD_AUDIO not granted (Android "
+                    + Build.VERSION.RELEASE + ", SDK " + Build.VERSION.SDK_INT + ")";
+            return;
         }
         audioError = "";
         try {
@@ -1574,7 +1589,8 @@ public class MainActivity extends Activity {
      *  only after captured audio, so a permission miss left it audible).
      *  Original volume/mute restored on stop or toggle ON. */
     private void applyPhoneMute() {
-        if (!phoneSoundOff || lowVolumeFallback) return;
+        // Hard rule: no running audio capture = no phone mute, ever.
+        if (!phoneSoundOff || lowVolumeFallback || !audioCaptureActive) return;
         try {
             AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
             if (am == null) return;
