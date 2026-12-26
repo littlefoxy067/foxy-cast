@@ -37,8 +37,7 @@ EOF
     "build-$name/gen/com/litfoxy/cast/Flavor.java" \
     src/com/litfoxy/cast/MainActivity.java \
     src/com/litfoxy/cast/CastService.java \
-    src/com/litfoxy/cast/UpdateProvider.java \
-    src/com/litfoxy/cast/RemoteService.java
+    src/com/litfoxy/cast/UpdateProvider.java
   "$BT/d8" --lib "$ANDROID_JAR" --min-api 23 --output "build-$name/dex" \
     $(find "build-$name/classes" -name '*.class')
   cp "build-$name/base.apk" "build-$name/unsigned.apk"

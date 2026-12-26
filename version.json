@@ -1,6 +1,6 @@
 {
-  "versionCode": 10,
-  "versionName": "2.0",
-  "apkUrl": "https://github.com/littlefoxy067/foxy-cast/releases/download/v2.0/foxy-cast-phone.apk",
-  "notes": "Split into FoxyCast Phone + FoxyCast TV. Install Phone on phone, TV on TV (final manual install), then update in-app. Old TV app: do not use this update, install foxy-cast-tv.apk."
+  "versionCode": 11,
+  "versionName": "2.1",
+  "apkUrl": "https://github.com/littlefoxy067/foxy-cast/releases/download/v2.1/foxy-cast-phone.apk",
+  "notes": "Split into FoxyCast Phone + FoxyCast TV v2.1. Install Phone on phone, TV on TV, then update in-app. Touchpad/Accessibility removed."
 }

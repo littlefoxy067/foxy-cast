@@ -1,6 +1,6 @@
 {
-  "versionCode": 10,
-  "versionName": "2.0",
-  "apkUrl": "https://github.com/littlefoxy067/foxy-cast/releases/download/v2.0/foxy-cast-tv.apk",
-  "notes": "FoxyCast TV (receiver only). Final manual install once, then in-app updates."
+  "versionCode": 11,
+  "versionName": "2.1",
+  "apkUrl": "https://github.com/littlefoxy067/foxy-cast/releases/download/v2.1/foxy-cast-tv.apk",
+  "notes": "FoxyCast TV v2.1 \u2014 touchpad/remote-control/Accessibility removed. Share + audio only."
 }

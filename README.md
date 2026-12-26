@@ -1,4 +1,4 @@
-# FoxyCast 🦊 — Phone + TV (v2.0)
+# FoxyCast 🦊 — Phone + TV (v2.1)
 
 Fast screen sharing on your own WiFi. **Two simple apps, no modes:**
 
@@ -10,19 +10,19 @@ Fast screen sharing on your own WiFi. **Two simple apps, no modes:**
 2. Phone: open **FoxyCast Phone** → **🔍 Find TV** → **📱 Share my screen** → allow capture.
 3. Phone screen + media audio play on TV (phone muted; **Phone sound** toggle for both).
 4. Stop: tap **⏹ Stop** (always visible on TV while receiving), or Stop on phone.
-   Long-press TV screen / Menu key brings the menu back. Touch works normally.
 
-Remote/mouse: TV remote D-pad moves cursor, OK taps phone, Back/Home go to phone,
-keyboard types on phone, TV mouse/touch click = tap phone, drag = swipe.
-Phone touchpad drags TV cursor. One-time on phone: **🎮 Enable remote control**
-→ turn **FoxyCast Phone** ON in Accessibility (only for remote taps/typing).
+No touchpad, no remote-control, **no Accessibility permission** (removed in
+v2.1 — it triggered Play Protect). An external USB mouse / the TV's own
+remote works on the TV app itself only, like any TV app: Android shows the
+real mouse pointer, D-pad/OK navigate the menu, click/Menu/Back while
+receiving shows the menu. It never taps or controls the phone.
 
 Rotate phone: stream resizes, TV refits fullscreen, aspect preserved.
 
-## Install (final manual install, then updates in-app)
-Install Phone APK on phone and TV APK on TV once (allow unknown apps if asked).
-Uninstall the old single FoxyCast. After that, each app checks its own
-`version-phone.json` / `version-tv.json` and updates in-app from GitHub
+## Install / updates
+Install Phone APK on phone and TV APK on TV once (allow unknown apps if
+asked). Uninstall the old single FoxyCast. After that, each app checks its
+own `version-phone.json` / `version-tv.json` and updates in-app from GitHub
 releases — tap **Check for update → Update → Install** (Android always asks
 you to tap Install; silent sideload updates are not possible).
 

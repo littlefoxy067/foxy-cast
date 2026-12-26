@@ -67,11 +67,12 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * FoxyCast — one APK, two modes.
- * Phone = sender: MediaProjection -> hardware H.264 encoder -> TCP.
- * TV box = receiver: TCP -> hardware H.264 decoder -> SurfaceView.
- * Local WiFi only, no cloud, no account. Default 480p, adaptive bitrate,
- * auto-reconnect, keepalive pings/acks. In-app update check via GitHub.
+ * FoxyCast Phone (sender) / FoxyCast TV (receiver), separate APKs.
+ * Phone: MediaProjection -> hardware H.264 + media audio -> TCP.
+ * TV box: TCP -> hardware H.264 decoder -> SurfaceView + AudioTrack.
+ * Local WiFi only. No touchpad, no remote-control, no Accessibility:
+ * an external USB mouse / TV remote works on the TV app itself only
+ * (Android native pointer/focus), it never taps the phone.
  */
 public class MainActivity extends Activity {
     static final int TCP_PORT = 48765;
@@ -81,7 +82,6 @@ public class MainActivity extends Activity {
     // v1.2 audio: phone media/game audio -> TV, IMA-ADPCM 48kHz stereo
     // (~384 kbps, 20ms packets, each packet resyncs decoder state).
     static final int AUDIO_FLAG = 0x40000000;
-    static final int CONTROL_FLAG = 0x20000000; // phone touchpad -> TV cursor
     static final int AUDIO_RATE = 48000;
     static final int AUDIO_FRAMES = 960; // 20ms at 48kHz
     // Update feed: version.json in the repo root, APK as a release asset.
@@ -94,14 +94,7 @@ public class MainActivity extends Activity {
     private SurfaceView surfaceView;
     private LinearLayout menu;
     private Button receiveBtn, shareBtn, stopBtn, updateBtn, phoneSoundBtn, tvStopBtn;
-    private TextView cursorView, touchpad;
-    private volatile float cursorX = 0.5f, cursorY = 0.5f; // normalized 0..1
     private volatile boolean receiving = false;
-    private java.io.OutputStream tvOut; // TV -> phone control channel
-    private final Object tvOutLock = new Object();
-    private final ArrayBlockingQueue<String> controlQueue = new ArrayBlockingQueue<>(50);
-    private int phoneRealW = 1080, phoneRealH = 2400;
-    private long lastRemoteWarnMs = 0;
     private volatile String updateApkUrl;
     private volatile String updateVersionName;
     private volatile boolean userStopping = false;
@@ -158,19 +151,9 @@ public class MainActivity extends Activity {
         // Touch fix: surface must not steal focus/touch from menu buttons.
         surfaceView.setFocusable(false);
         surfaceView.setFocusableInTouchMode(false);
-        if (Flavor.IS_TV) installTvMouse();
+        if (Flavor.IS_TV) installTvSurfaceTouch();
         root.addView(surfaceView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
-        cursorView = new TextView(this);
-        cursorView.setText("➤");
-        cursorView.setTextColor(Color.parseColor("#FF7A1A"));
-        cursorView.setTextSize(28);
-        cursorView.setShadowLayer(6, 2, 2, Color.BLACK);
-        cursorView.setVisibility(View.GONE);
-        cursorView.setClickable(false);
-        cursorView.setFocusable(false);
-        root.addView(cursorView, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT));
 
         menu = new LinearLayout(this);
         menu.setOrientation(LinearLayout.VERTICAL);
@@ -232,28 +215,6 @@ public class MainActivity extends Activity {
             });
             menu.addView(phoneSoundBtn);
 
-            touchpad = new TextView(this);
-            touchpad.setText("🖱  Touchpad — drag to move TV cursor, tap to click phone");
-            touchpad.setTextColor(Color.parseColor("#9FB3C8"));
-            touchpad.setGravity(Gravity.CENTER);
-            touchpad.setBackground(glass(Color.argb(150, 14, 24, 48),
-                    Color.argb(110, 255, 122, 26), dp(20), dp(1)));
-            touchpad.setPadding(dp(12), dp(36), dp(12), dp(36));
-            touchpad.setLayoutParams(matchWrap());
-            installTouchpad();
-            menu.addView(touchpad);
-
-            Button remoteBtn = makeButton("🎮  Enable remote control (Accessibility)");
-            remoteBtn.setOnClickListener(v -> {
-                setStatus("Turn ON FoxyCast in Accessibility settings.\n"
-                        + "Needed only so TV remote/mouse can tap this phone. "
-                        + "Sharing works without it.");
-                try {
-                    startActivity(new Intent(
-                            android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS));
-                } catch (Throwable ignored) {}
-            });
-            menu.addView(remoteBtn);
         }
 
         stopBtn = makeButton("⏹  Stop");
@@ -632,213 +593,27 @@ public class MainActivity extends Activity {
     }
 
 
-    // ------------------------------------------------------------- remote + mouse
-    /** Cursor shown on TV over the mirrored phone screen (normalized). */
-    private void showCursor() {
-        runOnUiThread(() -> {
-            DisplayMetrics dm = getResources().getDisplayMetrics();
-            cursorView.setX(cursorX * dm.widthPixels - dp(6));
-            cursorView.setY(cursorY * dm.heightPixels - dp(10));
-            cursorView.setVisibility(View.VISIBLE);
-            cursorView.bringToFront();
-        });
-    }
-    private void moveCursor(float dx, float dy) {
-        cursorX = Math.max(0f, Math.min(1f, cursorX + dx));
-        cursorY = Math.max(0f, Math.min(1f, cursorY + dy));
-        showCursor();
-    }
-    /** TV -> phone framed control: 'C' + int len + utf8 payload.
-     *  Shares the socket with 'K'/'3' acks; all writes synchronized. */
-    private void sendControlToPhone(String payload) {
-        java.io.OutputStream os = tvOut;
-        if (os == null) return;
-        new Thread(() -> {
-            try {
-                byte[] b = payload.getBytes("UTF-8");
-                synchronized (tvOutLock) {
-                    os.write('C');
-                    os.write((b.length >>> 24) & 0xFF);
-                    os.write((b.length >>> 16) & 0xFF);
-                    os.write((b.length >>> 8) & 0xFF);
-                    os.write(b.length & 0xFF);
-                    os.write(b);
-                    os.flush();
-                }
-            } catch (Throwable ignored) {}
-        }).start();
-    }
-    private void tvTapAtCursor() {
-        showCursor();
-        sendControlToPhone("TAP " + (int) (cursorX * 1000) + " " + (int) (cursorY * 1000));
-    }
-
-    /** TV mouse / touch on the mirrored screen controls the phone. */
-    private void installTvMouse() {
-        final float[] down = new float[2];
-        final long[] downMs = new long[1];
+    // ------------------------------------------------------------- TV mouse/remote (TV app only)
+    /** External USB mouse / touch on the TV controls the TV app itself
+     *  only: click/tap the mirrored picture to show/hide the menu (Stop
+     *  stays visible). Android draws the real mouse pointer natively.
+     *  Nothing is sent to the phone; there is no phone tapping. */
+    private void installTvSurfaceTouch() {
         surfaceView.setOnTouchListener((v, e) -> {
             if (!receiving) return false;
-            float nx = v.getWidth() > 0 ? e.getX() / v.getWidth() : 0.5f;
-            float ny = v.getHeight() > 0 ? e.getY() / v.getHeight() : 0.5f;
-            // Surface view is fitted to stream aspect but centered; its own
-            // coords are already stream-normalized. Cursor overlay is in
-            // screen coords, approximate with the same normalized point.
-            switch (e.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    down[0] = nx; down[1] = ny; downMs[0] = System.currentTimeMillis();
-                    cursorX = Math.max(0f, Math.min(1f, nx));
-                    cursorY = Math.max(0f, Math.min(1f, ny));
-                    showCursor();
-                    return true;
-                case MotionEvent.ACTION_MOVE:
-                    cursorX = Math.max(0f, Math.min(1f, nx));
-                    cursorY = Math.max(0f, Math.min(1f, ny));
-                    showCursor();
-                    return true;
-                case MotionEvent.ACTION_UP: {
-                    long dt = System.currentTimeMillis() - downMs[0];
-                    float dist = Math.abs(nx - down[0]) + Math.abs(ny - down[1]);
-                    if (dt > 600 && dist <= 0.04f) {
-                        // Long-press TV screen: menu back (touch stays normal).
-                        menu.setVisibility(menu.getVisibility() == View.VISIBLE
-                                ? View.GONE : View.VISIBLE);
-                        if (tvStopBtn != null) tvStopBtn.bringToFront();
-                    } else if (dist > 0.04f) {
-                        sendControlToPhone("SWIPE " + (int) (down[0] * 1000) + " "
-                                + (int) (down[1] * 1000) + " " + (int) (nx * 1000) + " "
-                                + (int) (ny * 1000) + " " + Math.max(120, Math.min(900, dt)));
-                    } else {
-                        tvTapAtCursor();
-                    }
-                    return true;
-                }
-            }
-            return true;
-        });
-        surfaceView.setOnGenericMotionListener((v, e) -> {
-            if (!receiving) return false;
-            if (e.getActionMasked() == MotionEvent.ACTION_HOVER_MOVE
-                    || e.getActionMasked() == MotionEvent.ACTION_MOVE) {
-                if (v.getWidth() > 0) cursorX = Math.max(0f, Math.min(1f, e.getX() / v.getWidth()));
-                if (v.getHeight() > 0) cursorY = Math.max(0f, Math.min(1f, e.getY() / v.getHeight()));
-                showCursor();
-                return true;
-            }
-            if (e.getActionMasked() == MotionEvent.ACTION_SCROLL) {
-                float dy = e.getAxisValue(MotionEvent.AXIS_VSCROLL);
-                sendControlToPhone("SWIPE " + (int) (cursorX * 1000) + " "
-                        + (int) (cursorY * 1000) + " " + (int) (cursorX * 1000) + " "
-                        + (int) (Math.max(0f, Math.min(1f, cursorY + (dy > 0 ? -0.25f : 0.25f))) * 1000)
-                        + " 250");
-                return true;
-            }
-            return false;
-        });
-    }
-
-    /** Phone touchpad: drag moves the TV cursor, tap clicks the phone
-     *  at the cursor (via Accessibility on this same phone). */
-    private void installTouchpad() {
-        final float[] last = new float[2];
-        final long[] downMs = new long[1];
-        final float[] moved = new float[1];
-        touchpad.setOnTouchListener((v, e) -> {
-            switch (e.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    if (v.getParent() != null)
-                        v.getParent().requestDisallowInterceptTouchEvent(true);
-                    last[0] = e.getX(); last[1] = e.getY();
-                    downMs[0] = System.currentTimeMillis(); moved[0] = 0;
-                    queueCursor();
-                    return true;
-                case MotionEvent.ACTION_MOVE: {
-                    float dx = (e.getX() - last[0]) / Math.max(1, v.getWidth()) * 1.6f;
-                    float dy = (e.getY() - last[1]) / Math.max(1, v.getHeight()) * 1.6f;
-                    last[0] = e.getX(); last[1] = e.getY();
-                    moved[0] += Math.abs(dx) + Math.abs(dy);
-                    moveCursor(dx, dy);
-                    queueCursor();
-                    return true;
-                }
-                case MotionEvent.ACTION_UP:
-                    if (v.getParent() != null)
-                        v.getParent().requestDisallowInterceptTouchEvent(false);
-                    if (moved[0] < 0.02f
-                            && System.currentTimeMillis() - downMs[0] < 400) {
-                        if (!RemoteService.tap((int) (cursorX * phoneRealW),
-                                (int) (cursorY * phoneRealH)))
-                            warnRemoteOff();
-                    }
-                    return true;
+            if (e.getActionMasked() == MotionEvent.ACTION_UP) {
+                menu.setVisibility(menu.getVisibility() == View.VISIBLE
+                        ? View.GONE : View.VISIBLE);
+                if (tvStopBtn != null) tvStopBtn.bringToFront();
+                if (menu.getVisibility() == View.VISIBLE && receiveBtn != null)
+                    receiveBtn.requestFocus();
             }
             return true;
         });
     }
-    private void queueCursor() {
-        String msg = "CURSOR " + (int) (cursorX * 1000) + " " + (int) (cursorY * 1000);
-        if (!controlQueue.offer(msg)) { controlQueue.poll(); controlQueue.offer(msg); }
-    }
-    private void drainControls(DataOutputStream out) throws Exception {
-        String msg; int sent = 0;
-        while (sent < 10 && (msg = controlQueue.poll()) != null) {
-            byte[] b = msg.getBytes("UTF-8");
-            out.writeInt(b.length);
-            out.writeInt(CONTROL_FLAG);
-            out.writeLong(0);
-            out.write(b);
-            sent++;
-        }
-        if (sent > 0) out.flush();
-    }
-    private void warnRemoteOff() {
-        long now = System.currentTimeMillis();
-        if (now - lastRemoteWarnMs < 8000) return;
-        lastRemoteWarnMs = now;
-        setStatus("Remote tap needs Accessibility ON for FoxyCast on the phone.\n"
-                + "Tap 🎮 Enable remote control, turn FoxyCast on. Sharing still works.");
-    }
-    /** Phone side: execute a TV remote/mouse/keyboard command. */
-    private void handlePhoneControl(String payload) {
-        try {
-            String[] t = payload.trim().split(" ");
-            if (t.length == 0) return;
-            switch (t[0]) {
-                case "TAP": {
-                    int x = Integer.parseInt(t[1]) * phoneRealW / 1000;
-                    int y = Integer.parseInt(t[2]) * phoneRealH / 1000;
-                    cursorX = Integer.parseInt(t[1]) / 1000f;
-                    cursorY = Integer.parseInt(t[2]) / 1000f;
-                    if (!RemoteService.tap(x, y)) warnRemoteOff();
-                    break;
-                }
-                case "SWIPE": {
-                    boolean ok = RemoteService.swipe(
-                            Integer.parseInt(t[1]) * phoneRealW / 1000,
-                            Integer.parseInt(t[2]) * phoneRealH / 1000,
-                            Integer.parseInt(t[3]) * phoneRealW / 1000,
-                            Integer.parseInt(t[4]) * phoneRealH / 1000,
-                            Long.parseLong(t[5]));
-                    if (!ok) warnRemoteOff();
-                    break;
-                }
-                case "BACK": if (!RemoteService.back()) warnRemoteOff(); break;
-                case "HOME": if (!RemoteService.home()) warnRemoteOff(); break;
-                case "RECENTS": if (!RemoteService.recents()) warnRemoteOff(); break;
-                case "CURSOR":
-                    cursorX = Integer.parseInt(t[1]) / 1000f;
-                    cursorY = Integer.parseInt(t[2]) / 1000f;
-                    break;
-                case "TEXT":
-                    if (!RemoteService.typeText(payload.substring(5))) warnRemoteOff();
-                    break;
-                case "DEL": if (!RemoteService.deleteChar()) warnRemoteOff(); break;
-                case "ENTER": if (!RemoteService.enter()) warnRemoteOff(); break;
-            }
-        } catch (Throwable ignored) {}
-    }
 
-    /** TV remote / keyboard while receiving controls the phone. */
+    /** TV remote works on the TV app itself: D-pad/OK navigate the menu
+     *  buttons normally; Menu/Back/OK while receiving shows the menu. */
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
         if (!receiving || e.getAction() != KeyEvent.ACTION_DOWN)
             return super.dispatchKeyEvent(e);
@@ -848,48 +623,21 @@ public class MainActivity extends Activity {
                 menu.setVisibility(View.GONE);
                 return true;
             }
-            return super.dispatchKeyEvent(e); // D-pad/touch menu normally
+            return super.dispatchKeyEvent(e);
         }
-        float step = e.isShiftPressed() ? 0.12f : 0.045f;
         switch (e.getKeyCode()) {
-            case KeyEvent.KEYCODE_DPAD_LEFT: moveCursor(-step, 0); syncCursorToPhone(); return true;
-            case KeyEvent.KEYCODE_DPAD_RIGHT: moveCursor(step, 0); syncCursorToPhone(); return true;
-            case KeyEvent.KEYCODE_DPAD_UP: moveCursor(0, -step); syncCursorToPhone(); return true;
-            case KeyEvent.KEYCODE_DPAD_DOWN: moveCursor(0, step); syncCursorToPhone(); return true;
+            case KeyEvent.KEYCODE_MENU:
+            case KeyEvent.KEYCODE_BACK:
             case KeyEvent.KEYCODE_DPAD_CENTER:
             case KeyEvent.KEYCODE_ENTER:
             case KeyEvent.KEYCODE_NUMPAD_ENTER:
-                // Enter types enter if a text field is focused on phone,
-                // otherwise taps at cursor. TV OK always taps.
-                if (e.getKeyCode() == KeyEvent.KEYCODE_DPAD_CENTER) tvTapAtCursor();
-                else sendControlToPhone("ENTER");
+                menu.setVisibility(View.VISIBLE);
+                if (tvStopBtn != null) tvStopBtn.bringToFront();
+                if (receiveBtn != null) receiveBtn.requestFocus();
                 return true;
-            case KeyEvent.KEYCODE_BACK:
-                sendControlToPhone("BACK"); return true;
-            case KeyEvent.KEYCODE_HOME:
-                sendControlToPhone("HOME"); return true;
-            case KeyEvent.KEYCODE_APP_SWITCH:
-                sendControlToPhone("RECENTS"); return true;
-            case KeyEvent.KEYCODE_MENU:
-                runOnUiThread(() -> menu.setVisibility(
-                        menu.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
-                return true;
-            case KeyEvent.KEYCODE_DEL:
-                sendControlToPhone("DEL"); return true;
-            case KeyEvent.KEYCODE_SPACE:
-                sendControlToPhone("TEXT  "); return true;
-            default: {
-                int uni = e.getUnicodeChar(e.getMetaState());
-                if (uni > 0 && !Character.isISOControl(uni)) {
-                    sendControlToPhone("TEXT " + (char) uni);
-                    return true;
-                }
+            default:
                 return super.dispatchKeyEvent(e);
-            }
         }
-    }
-    private void syncCursorToPhone() {
-        sendControlToPhone("CURSOR " + (int) (cursorX * 1000) + " " + (int) (cursorY * 1000));
     }
 
     // ------------------------------------------------------------- receiver (TV)
@@ -943,15 +691,13 @@ public class MainActivity extends Activity {
 
         // Ack keepalive: tell the phone every second that the TV is alive.
         final boolean[] ackAlive = {true};
-        try { tvOut = s.getOutputStream(); } catch (Throwable ignored) { tvOut = null; }
         receiving = true;
-        showCursor();
         Thread ackThread = new Thread(() -> {
             try {
                 java.io.OutputStream os = s.getOutputStream();
-                synchronized (tvOutLock) { os.write('3'); os.flush(); }
+                synchronized (os) { os.write('3'); os.flush(); }
                 while (ackAlive[0] && running) {
-                    synchronized (tvOutLock) { os.write('K'); os.flush(); }
+                    synchronized (os) { os.write('K'); os.flush(); }
                     Thread.sleep(1000);
                 }
             } catch (Throwable ignored) {}
@@ -1060,16 +806,6 @@ public class MainActivity extends Activity {
                     if (len < 0 || len > 4 * 1024 * 1024) throw new Exception("Bad frame size " + len);
                     if (frame.length < len) frame = new byte[len];
                     in.readFully(frame, 0, len);
-                    if ((flags & CONTROL_FLAG) != 0) {
-                        String msg = new String(frame, 0, len, "UTF-8");
-                        String[] t = msg.trim().split(" ");
-                        if (t.length >= 3 && "CURSOR".equals(t[0])) {
-                            cursorX = Integer.parseInt(t[1]) / 1000f;
-                            cursorY = Integer.parseInt(t[2]) / 1000f;
-                            showCursor();
-                        }
-                        continue;
-                    }
                     if ((flags & AUDIO_FLAG) != 0) {
                         if (audioTrack == null && !tvAudioFailed) startTvAudio();
                         byte[] pkt = new byte[len];
@@ -1110,8 +846,6 @@ public class MainActivity extends Activity {
         } finally {
             ackAlive[0] = false;
             receiving = false;
-            tvOut = null;
-            runOnUiThread(() -> cursorView.setVisibility(View.GONE));
         }
     }
 
@@ -1239,7 +973,6 @@ public class MainActivity extends Activity {
 
 
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        phoneRealW = dm.widthPixels; phoneRealH = dm.heightPixels;
         pendingDpi = dm.densityDpi;
         int[] dims = streamDims(dm.widthPixels, dm.heightPixels);
         pendingW = dims[0];
@@ -1305,7 +1038,6 @@ public class MainActivity extends Activity {
             long now = System.currentTimeMillis();
             if (now - lastResizeMs < 600) return; // debounce rotation flapping
             lastResizeMs = now;
-            phoneRealW = real.x; phoneRealH = real.y;
             int[] dims = streamDims(real.x, real.y);
             resizeW = dims[0];
             resizeH = dims[1];
@@ -1376,23 +1108,6 @@ public class MainActivity extends Activity {
                 while ((c = in.read()) >= 0) {
                     lastAckMs = System.currentTimeMillis();
                     if (c == '3') receiverVersion = 3;
-                    else if (c == 'C') {
-                        int len = 0;
-                        for (int i = 0; i < 4; i++) {
-                            int v = in.read(); if (v < 0) return;
-                            len = (len << 8) | v;
-                        }
-                        if (len < 0 || len > 65536) return;
-                        byte[] b = new byte[len];
-                        int got = 0;
-                        while (got < len) {
-                            int n = in.read(b, got, len - got);
-                            if (n < 0) return;
-                            got += n;
-                        }
-                        lastAckMs = System.currentTimeMillis();
-                        handlePhoneControl(new String(b, 0, len, "UTF-8"));
-                    }
                     // 'K' keepalive: lastAckMs already updated
                 }
             } catch (Throwable ignored) {}
@@ -1448,14 +1163,12 @@ public class MainActivity extends Activity {
                 + (audioCaptureActive
                     ? (phoneSoundOff ? "Audio on TV, phone muted. " : "Audio on TV + phone. ")
                     : "Video only (audio capture unavailable). ")
-                + "Tap Stop to end.\nTV remote/mouse + touchpad control this phone"
-                + (RemoteService.enabled() ? " 🎮" : " (enable 🎮 Accessibility for taps)."));
+                + "Tap Stop to end.");
 
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         byte[] chunk = new byte[256 * 1024];
         long lastSentMs = System.currentTimeMillis();
         while (running) {
-            drainControls(out);
             drainAudio(out);
             if (resizeRequested) {
                 resizeRequested = false;
