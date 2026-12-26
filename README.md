@@ -34,6 +34,22 @@ AudioPlaybackCapture (media/game, Android 10+)              → SurfaceView, ren
 3. Play Protect may warn (debug-signed sideload) → "Install anyway".
 4. Both devices on the **same WiFi**. No internet needed after install.
 
+## Remote + mouse (v1.3)
+
+- **TV remote:** D-pad moves the cursor on the TV, OK taps the phone at the
+  cursor, Back/Home go to the phone, Menu shows/hides the FoxyCast menu.
+- **TV keyboard:** typing sends text to the phone's focused text field,
+  Delete/Enter work too.
+- **TV mouse/touch:** move = cursor, click = tap phone, drag = swipe phone,
+  scroll wheel = scroll swipe.
+- **Phone touchpad:** drag in the FoxyCast touchpad to move the TV cursor,
+  tap to click the phone at the cursor.
+- **Accessibility permission (phone, one time):** tap
+  **🎮 Enable remote control** in FoxyCast, then turn **FoxyCast** ON in
+  Accessibility settings. Android requires this for any app to tap/swipe/type
+  on the phone for you. Sharing video/audio works without it — only remote
+  taps/typing need it. FoxyCast does not read your screen content.
+
 ## Limits (v1)
 
 - Audio (v1.2): phone media/game audio → TV speakers, phone media stream

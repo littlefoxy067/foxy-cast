@@ -28,7 +28,8 @@ javac -encoding UTF-8 -source 17 -target 17 -cp "$ANDROID_JAR" \
   -d build/classes \
   src/com/litfoxy/cast/MainActivity.java \
   src/com/litfoxy/cast/CastService.java \
-  src/com/litfoxy/cast/UpdateProvider.java
+  src/com/litfoxy/cast/UpdateProvider.java \
+  src/com/litfoxy/cast/RemoteService.java
 
 "$BT/d8" --lib "$ANDROID_JAR" --min-api 23 \
   --output build/dex \

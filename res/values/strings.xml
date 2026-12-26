@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_desc">Lets the TV remote, keyboard and mouse tap, swipe and type on this phone while FoxyCast is sharing. Only used for remote control you start; FoxyCast does not read your screen content.</string>
+</resources>
