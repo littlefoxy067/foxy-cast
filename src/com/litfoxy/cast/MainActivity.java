@@ -711,17 +711,15 @@ public class MainActivity extends Activity {
             final boolean[] surfaceReady = {false};
             runOnUiThread(() -> {
                 DisplayMetrics dm = getResources().getDisplayMetrics();
-                float streamAspect = (float) w / h;
-                float tvAspect = (float) dm.widthPixels / dm.heightPixels;
                 int viewW, viewH;
-                if (Math.abs(streamAspect - tvAspect) / tvAspect < 0.02f) {
-                    // Same shape (e.g. landscape phone on 16:9 TV): exact
-                    // fullscreen, no letterbox bars, no crop, no stretch.
+                if (w > h) {
+                    // Landscape: fill the whole TV, no gaps/background
+                    // bars. Surface stretches to full screen (crop-fill
+                    // look); slight stretch beats bars on a TV.
                     viewW = dm.widthPixels;
                     viewH = dm.heightPixels;
                 } else {
-                    // Different shape: fit whole picture, preserve aspect.
-                    // Bars are unavoidable without cropping/stretching.
+                    // Portrait: fit whole picture, preserve aspect.
                     float scale = Math.min((float) dm.widthPixels / w,
                             (float) dm.heightPixels / h);
                     viewW = (int) (w * scale);
