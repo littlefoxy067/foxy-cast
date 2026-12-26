@@ -1,6 +1,7 @@
 package com.litfoxy.cast;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
@@ -29,6 +30,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.os.Process;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -121,6 +123,8 @@ public class MainActivity extends Activity {
     private volatile boolean audioHeard = false;      // non-silent PCM captured
     private volatile boolean audioSilentWarned = false;
     private volatile boolean muteKilledAudio = false; // this ROM captures post-mute silence
+    private volatile boolean lowVolumeFallback = false; // mute killed capture: phone at min volume, TV boosted
+    private volatile int audioGain = 1;                 // PCM boost in low-volume fallback
     private volatile long audioCaptureStartMs = 0;
     private volatile long lastAudioHeardMs = 0;
     private volatile boolean tvAudioHeard = false;
@@ -219,8 +223,15 @@ public class MainActivity extends Activity {
             phoneSoundBtn.setOnClickListener(v -> {
                 phoneSoundOff = !phoneSoundOff;
                 phoneSoundBtn.setText(phoneSoundLabel());
-                if (phoneSoundOff) { muteKilledAudio = false; maybeMutePhone(); }
-                else restorePhoneMute();
+                if (phoneSoundOff) {
+                    muteKilledAudio = false;
+                    lowVolumeFallback = false;
+                    audioGain = 1;
+                    // OFF means OFF now, even if audio capture is
+                    // unavailable or nothing has been captured yet.
+                    if (running) applyPhoneMute();
+                    else setStatus("Phone sound OFF — phone will mute when sharing starts and audio is captured.");
+                } else restorePhoneMute();
             });
             menu.addView(phoneSoundBtn);
 
@@ -969,32 +980,80 @@ public class MainActivity extends Activity {
         if (Flavor.IS_TV || running) return;
         pendingIp = ipField.getText().toString().trim();
         if (pendingIp.isEmpty()) { setStatus("Type the TV IP first, or tap Find TV."); return; }
-        // ONE combined request: two back-to-back requestPermissions calls
-        // cancel each other on Android 13+, which silently lost
-        // RECORD_AUDIO (needed by AudioPlaybackCapture, not the mic) and
-        // made shares video-only. If denied we still share video-only.
-        java.util.ArrayList<String> need = new java.util.ArrayList<>();
+        // RECORD_AUDIO must be granted BEFORE capture: Android requires it
+        // for AudioPlaybackCapture (it is not used for the microphone).
+        // Ask for it alone, with an explanation first. v2.2 bundled it
+        // with POST_NOTIFICATIONS and silently shared video-only on
+        // denial, so the dialog could be missed/denied unnoticed and
+        // phone-mute never engaged (it waited for captured audio).
         if (Build.VERSION.SDK_INT >= 29
                 && checkSelfPermission("android.permission.RECORD_AUDIO")
-                        != PackageManager.PERMISSION_GRANTED)
-            need.add("android.permission.RECORD_AUDIO");
-        if (Build.VERSION.SDK_INT >= 33
-                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
-                        != PackageManager.PERMISSION_GRANTED)
-            need.add("android.permission.POST_NOTIFICATIONS");
-        if (!need.isEmpty()) {
-            try {
-                requestPermissions(need.toArray(new String[0]), 43);
-                return;
-            } catch (Exception ignored) {}
+                        != PackageManager.PERMISSION_GRANTED) {
+            boolean askedBefore = getSharedPreferences("foxycast", MODE_PRIVATE)
+                    .getBoolean("askedRecordAudio", false);
+            boolean canAskAgain = !askedBefore
+                    || shouldShowRequestPermissionRationale("android.permission.RECORD_AUDIO");
+            AlertDialog.Builder b = new AlertDialog.Builder(this)
+                    .setTitle("🎙 Audio permission needed")
+                    .setMessage("To send media sound to the TV, Android needs the "
+                            + "Microphone permission (RECORD_AUDIO). FoxyCast never "
+                            + "uses your microphone — it only captures other apps' "
+                            + "media audio. Without it, sharing is video-only and "
+                            + "sound stays on the phone.")
+                    .setNegativeButton("Share video only", (d, w) -> launchCaptureIntent())
+                    .setNeutralButton("Cancel", null);
+            if (canAskAgain) {
+                b.setPositiveButton("Allow", (d, w) -> {
+                    getSharedPreferences("foxycast", MODE_PRIVATE).edit()
+                            .putBoolean("askedRecordAudio", true).apply();
+                    try {
+                        requestPermissions(
+                                new String[]{"android.permission.RECORD_AUDIO"}, 43);
+                    } catch (Exception e) { showAudioPermissionDenied(); }
+                });
+            } else {
+                // Permanently denied: system will not show the dialog again.
+                b.setPositiveButton("Open Settings", (d, w) -> openAppSettings());
+            }
+            b.show();
+            return;
         }
         launchCaptureIntent();
+    }
+
+    private void openAppSettings() {
+        try {
+            Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+            setStatus("Allow Microphone permission for FoxyCast Phone, then tap Share again.");
+        } catch (Exception e) {
+            setStatus("Open Settings > Apps > FoxyCast Phone > Permissions > Microphone > Allow, then tap Share again.");
+        }
+    }
+
+    private void showAudioPermissionDenied() {
+        setStatus("Microphone permission denied — TV audio needs it. Allow it in Settings, or share video only.");
+        new AlertDialog.Builder(this)
+                .setTitle("🎙 Permission denied")
+                .setMessage("Without the Microphone permission, Android blocks "
+                        + "media-audio capture: the TV gets video only and sound "
+                        + "stays on the phone. Allow it in Settings "
+                        + "(Permissions > Microphone), then tap Share again.")
+                .setPositiveButton("Open Settings", (d, w) -> openAppSettings())
+                .setNegativeButton("Share video only", (d, w) -> launchCaptureIntent())
+                .setNeutralButton("Cancel", null)
+                .show();
     }
 
     @Override public void onRequestPermissionsResult(int requestCode,
             String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == 43) launchCaptureIntent(); // granted or not: share anyway
+        if (requestCode != 43) return;
+        boolean granted = grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (granted) launchCaptureIntent();
+        else showAudioPermissionDenied(); // never silently go video-only
     }
 
     private void launchCaptureIntent() {
@@ -1218,10 +1277,17 @@ public class MainActivity extends Activity {
         }
         // Audio only after video capture is up; failure = video-only.
         if (!audioCaptureActive) startAudioCapture();
+        if (!audioCaptureActive && phoneSoundOff) {
+            // No audio to capture, so nothing to protect: OFF mutes now.
+            applyPhoneMute();
+        }
         setStatus("Sharing " + pendingW + "x" + pendingH + " to " + pendingIp + " 🦊\n"
                 + (audioCaptureActive
-                    ? "Audio capturing — play media, it should come from the TV. "
-                    : "Video only (audio capture unavailable — check RECORD_AUDIO permission). ")
+                    ? (phoneSoundOff
+                        ? "Audio capturing — phone mutes as soon as media audio is captured, sound comes from the TV. "
+                        : "Audio capturing — sound on phone and TV. ")
+                    : "Video only (audio capture unavailable — allow Microphone permission for TV audio). "
+                      + (phoneSoundOff ? "Phone muted. " : ""))
                 + "Tap Stop to end.");
 
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -1312,6 +1378,8 @@ public class MainActivity extends Activity {
                 throw new Exception("AudioRecord not recording");
             audioCaptureActive = true;
             audioRunning = true;
+            lowVolumeFallback = false;
+            audioGain = 1;
             audioHeard = false;
             audioSilentWarned = false;
             audioCaptureStartMs = System.currentTimeMillis();
@@ -1337,6 +1405,7 @@ public class MainActivity extends Activity {
                         }
                         break;
                     }
+                    if (audioGain > 1) applyGain(pcm, audioGain);
                     onCapturedPcm(pcm);
                     byte[] pkt = encodeAdpcmPacket(pcm, left, right);
                     if (!audioQueue.offer(pkt)) {
@@ -1365,14 +1434,8 @@ public class MainActivity extends Activity {
         audioRecord = null;
         audioQueue.clear();
         restorePhoneMute();
-        try {
-            if (savedMusicVolume >= 0) {
-                AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-                if (am != null) am.setStreamVolume(AudioManager.STREAM_MUSIC,
-                        savedMusicVolume, 0);
-            }
-        } catch (Throwable ignored) {}
-        savedMusicVolume = -1;
+        lowVolumeFallback = false;
+        audioGain = 1;
         audioHeard = false;
     }
     private static int peakOf(byte[] pcm) {
@@ -1390,36 +1453,48 @@ public class MainActivity extends Activity {
             lastAudioHeardMs = now;
             if (!audioHeard) {
                 audioHeard = true;
-                setStatus("Sharing 🦊 🔊 audio captured — sending to TV");
                 maybeMutePhone();
+                setStatus(phoneSoundOff && !lowVolumeFallback
+                        ? "Sharing 🦊 🔊 audio captured — phone muted, sound on TV"
+                        : "Sharing 🦊 🔊 audio captured — sending to TV");
+            } else if (phoneSoundOff && !lowVolumeFallback && !weMutedMusic) {
+                maybeMutePhone(); // enforce OFF if something unmuted us
             }
             return;
         }
         // Digital silence. Cases: nothing playing, app blocks capture
         // (DRM/opt-out, silence by design), or our mute killed capture.
-        if (weMutedMusic && audioHeard && lastAudioHeardMs > 0
+        if (weMutedMusic && !lowVolumeFallback && audioHeard && lastAudioHeardMs > 0
                 && now - lastAudioHeardMs > 2500) {
             // Was hearing audio, muted, now exact silence: this ROM
-            // captures post-mute. Unmute for good this session.
+            // captures post-mute, so a hard mute also silences the TV.
+            // Keep the toggle OFF: drop the phone to minimum volume
+            // (barely audible) and boost the captured PCM for the TV.
             muteKilledAudio = true;
-            phoneSoundOff = false;
-            restorePhoneMute();
-            runOnUiThread(() -> {
-                if (phoneSoundBtn != null) phoneSoundBtn.setText(phoneSoundLabel());
-            });
-            setStatus("Sharing 🦊 🔊 phone sound back ON — muting killed TV audio on this phone, so audio plays on both");
+            enterLowVolumeFallback();
+            setStatus("Sharing 🦊 🔇 phone at minimum volume — full mute killed TV audio on this phone, so TV audio is boosted instead");
         } else if (!audioHeard && !audioSilentWarned
                 && now - audioCaptureStartMs > 4000) {
             audioSilentWarned = true;
-            setStatus("Sharing 🦊 🔇 no audio captured yet — play media in an app that allows capture (local video/music/browser). Spotify/Netflix/DRM apps block capture = silence by Android design");
+            if (weMutedMusic && phoneSoundOff && !lowVolumeFallback) {
+                // Muted before anything was captured: on post-mute ROMs
+                // capture would stay silent forever. Probe at minimum
+                // phone volume with TV-side gain instead.
+                enterLowVolumeFallback();
+                setStatus("Sharing 🦊 🔇 phone at minimum volume — play media, audio should come from the TV");
+            } else {
+                setStatus("Sharing 🦊 🔇 no audio captured yet — play media in an app that allows capture (local video/music/browser). Spotify/Netflix/DRM apps block capture = silence by Android design");
+            }
         }
     }
     private void maybeMutePhone() {
-        if (phoneSoundOff && audioHeard && !muteKilledAudio) applyPhoneMute();
+        if (phoneSoundOff && audioHeard && !lowVolumeFallback) applyPhoneMute();
     }
     /** Capture can be post-volume on some ROMs: volume 0 / muted phone =
-     *  silent capture. Raise to a sane level for the share, restore after. */
+     *  silent capture. Only raise volume when phone sound is ON; when OFF
+     *  we mute after first captured audio instead of blasting the phone. */
     private void ensurePhoneVolumeForCapture() {
+        if (phoneSoundOff) return;
         try {
             AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
             if (am == null) return;
@@ -1434,30 +1509,66 @@ public class MainActivity extends Activity {
                         Math.max(1, max / 2), 0);
         } catch (Throwable ignored) {}
     }
-    /** Mute phone media stream so sound comes from the TV only. Stream-mute
-     *  (not volume 0); restored on stop/toggle. Only after audio is heard. */
+    /** Hard-mute phone media: stream-mute AND volume 0, verified. Toggle
+     *  OFF must actually silence the phone (v2.2 only stream-muted, and
+     *  only after captured audio, so a permission miss left it audible).
+     *  Original volume/mute restored on stop or toggle ON. */
     private void applyPhoneMute() {
-        if (!phoneSoundOff || !audioCaptureActive || weMutedMusic || muteKilledAudio) return;
+        if (!phoneSoundOff || lowVolumeFallback) return;
         try {
             AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
             if (am == null) return;
-            wasMusicMuted = am.isStreamMute(AudioManager.STREAM_MUSIC);
-            if (!wasMusicMuted)
-                am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
-                        AudioManager.ADJUST_MUTE, 0);
+            if (!weMutedMusic) {
+                wasMusicMuted = am.isStreamMute(AudioManager.STREAM_MUSIC);
+                if (savedMusicVolume < 0)
+                    savedMusicVolume = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+            }
+            am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                    AudioManager.ADJUST_MUTE, 0);
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0);
             weMutedMusic = true;
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
-    private void restorePhoneMute() {
-        if (!weMutedMusic) return;
-        weMutedMusic = false;
-        if (wasMusicMuted) return;
+    /** This ROM captures post-mute silence: minimum phone volume + PCM
+     *  gain keeps the phone near-silent while the TV stays loud. */
+    private void enterLowVolumeFallback() {
+        lowVolumeFallback = true;
+        audioGain = 12;
         try {
             AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-            if (am != null)
+            if (am == null) return;
+            am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                    AudioManager.ADJUST_UNMUTE, 0);
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, 1, 0);
+        } catch (Throwable ignored) {}
+    }
+    private static void applyGain(byte[] pcm, int gain) {
+        for (int i = 0; i + 1 < pcm.length; i += 2) {
+            int v = (short) ((pcm[i] & 0xFF) | (pcm[i + 1] << 8));
+            v = Math.max(-32768, Math.min(32767, v * gain));
+            pcm[i] = (byte) v;
+            pcm[i + 1] = (byte) (v >> 8);
+        }
+    }
+    private void restorePhoneMute() {
+        lowVolumeFallback = false;
+        audioGain = 1;
+        if (!weMutedMusic && savedMusicVolume < 0) return;
+        boolean wasMuted = wasMusicMuted;
+        int saved = savedMusicVolume;
+        weMutedMusic = false;
+        savedMusicVolume = -1;
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            if (!wasMuted)
                 am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
                         AudioManager.ADJUST_UNMUTE, 0);
-        } catch (Exception ignored) {}
+            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            int target = saved > 0 ? saved : Math.max(1, max / 2);
+            if (!wasMuted) am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0);
+            else if (saved >= 0) am.setStreamVolume(AudioManager.STREAM_MUSIC, saved, 0);
+        } catch (Throwable ignored) {}
     }
     /** Interleave queued audio packets into the video stream (same socket,
      *  written only from the sender thread). Old receiver = drop audio. */

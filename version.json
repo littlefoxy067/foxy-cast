@@ -1,6 +1,6 @@
 {
-  "versionCode": 12,
-  "versionName": "2.2",
-  "apkUrl": "https://github.com/littlefoxy067/foxy-cast/releases/download/v2.2/foxy-cast-phone.apk",
-  "notes": "FoxyCast v2.2 \u2014 audio fix: mute only after audio heard + auto-unmute if mute kills capture, combined permission request, mic+projection service, TV unmute/volume/focus, silent-capture diagnostics."
+  "versionCode": 13,
+  "versionName": "2.3",
+  "apkUrl": "https://github.com/littlefoxy067/foxy-cast/releases/download/v2.3/foxy-cast-phone.apk",
+  "notes": "FoxyCast v2.3 — RECORD_AUDIO requested properly on Share with explanation + Settings deep-link on denial (no silent video-only); Phone sound OFF hard-mutes phone (stream-mute + volume 0) immediately on toggle / as soon as audio is captured, with minimum-volume + boosted-TV fallback on ROMs where mute kills capture."
 }
