@@ -23,7 +23,7 @@ AudioPlaybackCapture (media/game, Android 10+)              → SurfaceView, ren
 ```
 
 - Discovery: UDP broadcast on port 48766, with manual IP entry as fallback.
-- Package `com.litfoxy.cast` · version 1.2 (3) · minSdk 23 · targetSdk 34.
+- Package `com.litfoxy.cast` · version 1.3 (4) · minSdk 23 · targetSdk 34.
   Built for old/spoofed Android TV boxes (e.g. MXQ-style) and modern phones.
 - Debug-signed for sideloading, not Play Store.
 

@@ -114,6 +114,7 @@ public class MainActivity extends Activity {
     private AudioTrack audioTrack;
     private final ArrayBlockingQueue<byte[]> tvAudioQueue = new ArrayBlockingQueue<>(50);
     private volatile boolean tvAudioAlive = false;
+    private volatile boolean tvAudioFailed = false;
 
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
@@ -246,7 +247,7 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             HttpURLConnection c = null;
             try {
-                c = (HttpURLConnection) new URL(UPDATE_JSON_URL).openConnection();
+                c = (HttpURLConnection) new URL(UPDATE_JSON_URL + "?t=" + System.currentTimeMillis()).openConnection();
                 c.setConnectTimeout(6000);
                 c.setReadTimeout(6000);
                 c.setRequestProperty("Cache-Control", "no-cache");
@@ -289,7 +290,12 @@ public class MainActivity extends Activity {
     }
 
     private void downloadUpdate() {
-        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+        boolean canInstall = true;
+        try {
+            if (Build.VERSION.SDK_INT >= 26)
+                canInstall = getPackageManager().canRequestPackageInstalls();
+        } catch (Throwable ignored) { canInstall = true; }
+        if (!canInstall) {
             setStatus("Allow FoxyCast to install updates, then tap update again.");
             try {
                 Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -359,7 +365,7 @@ public class MainActivity extends Activity {
                         WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "foxycast");
             }
             if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire();
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
         try {
             if (wakeLock == null) {
                 PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
@@ -538,16 +544,16 @@ public class MainActivity extends Activity {
                 try { s.setKeepAlive(true); } catch (Exception ignored) {}
                 try { s.setReceiveBufferSize(256 * 1024); } catch (Exception ignored) {}
                 try { receiveStream(s); }
-                catch (Exception e) {
-                    if (running) setStatus("Phone disconnected. Waiting again…\nThis TV IP: " + localIp());
+                catch (Throwable e) {
+                    if (running) setStatus("Stream ended (" + e + "). Waiting again…\nThis TV IP: " + localIp());
                 } finally {
                     closeQuietly(s);
                     releaseDecoder();
                     setBusyUi(running, false);
                 }
             }
-        } catch (Exception e) {
-            if (running) setStatus("Receiver error: " + e.getMessage());
+        } catch (Throwable e) {
+            if (running) setStatus("Receiver error: " + e);
         }
     }
 
@@ -575,7 +581,7 @@ public class MainActivity extends Activity {
                     os.flush();
                     Thread.sleep(1000);
                 }
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
         });
         ackThread.setDaemon(true);
         ackThread.start();
@@ -602,23 +608,31 @@ public class MainActivity extends Activity {
                     viewW = (int) (w * scale);
                     viewH = (int) (h * scale);
                 }
+                SurfaceHolder holder = surfaceView.getHolder();
+                // Decoder buffer = stream size; the view scales it to fit.
+                // Old MXQ decoders crash if configured mid-resize, so wait
+                // for surfaceChanged / settle before configuring.
+                try { holder.setFixedSize(w, h); } catch (Throwable ignored) {}
+                holder.addCallback(new SurfaceHolder.Callback() {
+                    @Override public void surfaceCreated(SurfaceHolder hh) {
+                        synchronized (lock) { surfaceReady[0] = true; lock.notifyAll(); }
+                    }
+                    @Override public void surfaceChanged(SurfaceHolder hh, int f, int ww, int hh2) {
+                        synchronized (lock) { surfaceReady[0] = true; lock.notifyAll(); }
+                    }
+                    @Override public void surfaceDestroyed(SurfaceHolder hh) {}
+                });
                 FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                         viewW, viewH, Gravity.CENTER);
                 surfaceView.setLayoutParams(lp);
                 surfaceView.setVisibility(View.VISIBLE);
                 menu.setVisibility(View.GONE);
                 setTvImmersive(true);
-                SurfaceHolder holder = surfaceView.getHolder();
                 if (holder.getSurface() != null && holder.getSurface().isValid()) {
-                    synchronized (lock) { surfaceReady[0] = true; lock.notifyAll(); }
-                } else {
-                    holder.addCallback(new SurfaceHolder.Callback() {
-                        @Override public void surfaceCreated(SurfaceHolder hh) {
-                            synchronized (lock) { surfaceReady[0] = true; lock.notifyAll(); }
-                        }
-                        @Override public void surfaceChanged(SurfaceHolder hh, int f, int ww, int hh2) {}
-                        @Override public void surfaceDestroyed(SurfaceHolder hh) {}
-                    });
+                    // Already valid: give the resize 350ms to settle, then go.
+                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                        synchronized (lock) { surfaceReady[0] = true; lock.notifyAll(); }
+                    }, 350);
                 }
             });
             synchronized (lock) {
@@ -629,15 +643,21 @@ public class MainActivity extends Activity {
             if (surface == null || !surface.isValid()) throw new Exception("No display surface");
 
             MediaFormat fmt = MediaFormat.createVideoFormat(MIME, w, h);
-            fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024);
-            if (Build.VERSION.SDK_INT >= 30) {
-                try { fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1); } catch (Exception ignored) {}
+            try {
+                decoder = MediaCodec.createDecoderByType(MIME);
+                decoder.configure(fmt, surface, null, 0);
+                decoder.start();
+            } catch (Throwable first) {
+                // Weak/spoofed TV decoder: release and retry once, plain.
+                releaseDecoder();
+                decoder = MediaCodec.createDecoderByType(MIME);
+                decoder.configure(MediaFormat.createVideoFormat(MIME, w, h),
+                        surface, null, 0);
+                decoder.start();
             }
-            decoder = MediaCodec.createDecoderByType(MIME);
-            decoder.configure(fmt, surface, null, 0);
-            decoder.start();
             setStatus("Receiving " + w + "x" + h + " 🦊");
-            startTvAudio();
+            // TV audio starts lazily on the first audio packet (below), so
+            // an audio failure can never take the video down at connect.
 
             // Drain decoded frames on their own thread so the decoder never
             // stalls waiting for the network reader (old freeze/hang cause).
@@ -649,12 +669,13 @@ public class MainActivity extends Activity {
                     try {
                         int outIdx = dec.dequeueOutputBuffer(info, 10000);
                         if (outIdx >= 0) dec.releaseOutputBuffer(outIdx, info.size > 0);
-                    } catch (Exception e) { break; }
+                    } catch (Throwable e) { break; }
                 }
             });
             drain.setDaemon(true);
             drain.start();
 
+            tvAudioFailed = false;
             byte[] frame = new byte[512 * 1024];
             boolean dropUntilKeyframe = false;
             try {
@@ -667,6 +688,7 @@ public class MainActivity extends Activity {
                     if (frame.length < len) frame = new byte[len];
                     in.readFully(frame, 0, len);
                     if ((flags & AUDIO_FLAG) != 0) {
+                        if (audioTrack == null && !tvAudioFailed) startTvAudio();
                         byte[] pkt = new byte[len];
                         System.arraycopy(frame, 0, pkt, 0, len);
                         if (!tvAudioQueue.offer(pkt)) {
@@ -713,19 +735,16 @@ public class MainActivity extends Activity {
         try {
             int minBuf = AudioTrack.getMinBufferSize(AUDIO_RATE,
                     AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-            audioTrack = new AudioTrack.Builder()
-                    .setAudioAttributes(new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build())
-                    .setAudioFormat(new AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(AUDIO_RATE)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                            .build())
-                    .setBufferSizeInBytes(Math.max(minBuf * 2, 16384))
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build();
+            int bufSize = Math.max(minBuf > 0 ? minBuf * 2 : 0, 16384);
+            // Legacy constructor on purpose: present on every Android,
+            // unlike Builder paths that crash spoofed/old TV boxes.
+            @SuppressWarnings("deprecation")
+            AudioTrack track0 = new AudioTrack(AudioManager.STREAM_MUSIC, AUDIO_RATE,
+                    AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT,
+                    bufSize, AudioTrack.MODE_STREAM);
+            if (track0.getState() != AudioTrack.STATE_INITIALIZED)
+                throw new Exception("AudioTrack not initialized");
+            audioTrack = track0;
             audioTrack.play();
             tvAudioQueue.clear();
             tvAudioAlive = true;
@@ -744,25 +763,30 @@ public class MainActivity extends Activity {
                         if (first) { Thread.sleep(100); first = false; } // jitter/sync cushion
                         byte[] pcm = decodeAdpcmPacket(pkt);
                         if (pcm != null) track.write(pcm, 0, pcm.length);
-                    } catch (Exception e) { break; }
+                    } catch (Throwable e) { break; }
                 }
             });
             t.setDaemon(true);
             t.start();
-        } catch (Exception e) {
-            audioTrack = null; // video-only fallback, never kill the stream
+        } catch (Throwable e) {
+            // Audio must never kill video. Remember failure for this stream
+            // so we don't retry (and re-crash) on every packet.
+            tvAudioFailed = true;
+            tvAudioAlive = false;
+            try { if (audioTrack != null) audioTrack.release(); } catch (Throwable ignored) {}
+            audioTrack = null;
         }
     }
     private void stopTvAudio() {
         tvAudioAlive = false;
         tvAudioQueue.clear();
         try { if (audioTrack != null) { audioTrack.stop(); audioTrack.release(); } }
-        catch (Exception ignored) {}
+        catch (Throwable ignored) {}
         audioTrack = null;
     }
 
     private void releaseDecoder() {
-        try { if (decoder != null) { decoder.stop(); decoder.release(); } } catch (Exception ignored) {}
+        try { if (decoder != null) { decoder.stop(); decoder.release(); } } catch (Throwable ignored) {}
         decoder = null;
     }
 
@@ -910,7 +934,7 @@ public class MainActivity extends Activity {
             try {
                 connectAndStream();
                 attempt = 0;
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 if (!running || userStopping) break;
                 if ("RESIZE".equals(e.getMessage())) {
                     attempt = 0;
@@ -1169,7 +1193,7 @@ public class MainActivity extends Activity {
             audioThread.setDaemon(true);
             audioThread.start();
             applyPhoneMute();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             audioCaptureActive = false;
             audioRunning = false;
             try { if (audioRecord != null) audioRecord.release(); } catch (Exception ignored) {}
