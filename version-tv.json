@@ -1,6 +1,6 @@
 {
-  "versionCode": 13,
-  "versionName": "2.3",
-  "apkUrl": "https://github.com/littlefoxy067/foxy-cast/releases/download/v2.3/foxy-cast-tv.apk",
-  "notes": "FoxyCast v2.3 — RECORD_AUDIO requested properly on Share with explanation + Settings deep-link on denial (no silent video-only); Phone sound OFF hard-mutes phone (stream-mute + volume 0) immediately on toggle / as soon as audio is captured, with minimum-volume + boosted-TV fallback on ROMs where mute kills capture."
+  "versionCode": 14,
+  "versionName": "2.4",
+  "apkUrl": "https://github.com/littlefoxy067/foxy-cast/releases/download/v2.4/foxy-cast-tv.apk",
+  "notes": "FoxyCast v2.4 — audio aligned to PhoneCast reference: mediaProjection-only foreground service (microphone FGS type removed), no excludeUid, raw PCM instead of ADPCM, foreground service up before getMediaProjection, exact audio error shown in status. TV: Test TV sound tone button."
 }

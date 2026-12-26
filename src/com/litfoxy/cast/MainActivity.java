@@ -81,8 +81,8 @@ public class MainActivity extends Activity {
     static final int UDP_PORT = 48766;
     static final int MAGIC = 0x464F5859; // "FOXY"
     static final String MIME = MediaFormat.MIMETYPE_VIDEO_AVC;
-    // v1.2 audio: phone media/game audio -> TV, IMA-ADPCM 48kHz stereo
-    // (~384 kbps, 20ms packets, each packet resyncs decoder state).
+    // v2.4 audio: raw PCM 48kHz stereo like PhoneCast (no ADPCM codec in
+    // the path; ~1.5Mbps is trivial on WiFi). TV still decodes old ADPCM.
     static final int AUDIO_FLAG = 0x40000000;
     static final int AUDIO_RATE = 48000;
     static final int AUDIO_FRAMES = 960; // 20ms at 48kHz
@@ -116,7 +116,7 @@ public class MainActivity extends Activity {
     private AudioRecord audioRecord;
     private Thread audioThread;
     private volatile boolean audioRunning = false;
-    private final ArrayBlockingQueue<byte[]> audioQueue = new ArrayBlockingQueue<>(50);
+    private final ArrayBlockingQueue<byte[]> audioQueue = new ArrayBlockingQueue<>(100);
     private boolean wasMusicMuted = false;
     private boolean weMutedMusic = false;
     private int savedMusicVolume = -1;
@@ -132,6 +132,7 @@ public class MainActivity extends Activity {
     private final ArrayBlockingQueue<byte[]> tvAudioQueue = new ArrayBlockingQueue<>(50);
     private volatile boolean tvAudioAlive = false;
     private volatile boolean tvAudioFailed = false;
+    private volatile String audioError = ""; // exact capture failure, shown in status
 
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
@@ -195,6 +196,9 @@ public class MainActivity extends Activity {
             receiveBtn = makeButton("📺  Receive on this TV", true);
             receiveBtn.setOnClickListener(v -> startReceiver());
             menu.addView(receiveBtn);
+            Button testToneBtn = makeButton("🔊  Test TV sound");
+            testToneBtn.setOnClickListener(v -> playTestTone());
+            menu.addView(testToneBtn);
         }
 
         if (!Flavor.IS_TV) {
@@ -939,7 +943,7 @@ public class MainActivity extends Activity {
                             continue;
                         }
                         if (first) { Thread.sleep(100); first = false; } // jitter/sync cushion
-                        byte[] pcm = decodeAdpcmPacket(pkt);
+                        byte[] pcm = pkt.length == AUDIO_FRAMES * 4 ? pkt : decodeAdpcmPacket(pkt);
                         if (pcm != null) {
                             if (!tvAudioHeard && peakOf(pcm) > 200) {
                                 tvAudioHeard = true;
@@ -961,6 +965,47 @@ public class MainActivity extends Activity {
             try { if (audioTrack != null) audioTrack.release(); } catch (Throwable ignored) {}
             audioTrack = null;
         }
+    }
+    /** Diagnostic: proves TV AudioTrack/HDMI path independent of phone. */
+    private void playTestTone() {
+        setStatus("Playing test tone on TV… if silent, TV volume/HDMI is the problem, not the phone.");
+        new Thread(() -> {
+            try {
+                try {
+                    AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                    if (am != null) {
+                        if (am.isStreamMute(AudioManager.STREAM_MUSIC))
+                            am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                                    AudioManager.ADJUST_UNMUTE, 0);
+                        int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                        if (max > 0 && am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0)
+                            am.setStreamVolume(AudioManager.STREAM_MUSIC,
+                                    Math.max(1, (max * 3) / 5), 0);
+                    }
+                } catch (Throwable ignored) {}
+                int frames = AUDIO_RATE; // 1 second
+                byte[] pcm = new byte[frames * 4];
+                for (int i = 0; i < frames; i++) {
+                    short v = (short) (Math.sin(2 * Math.PI * 880 * i / AUDIO_RATE) * 12000);
+                    pcm[i * 4] = (byte) v; pcm[i * 4 + 1] = (byte) (v >> 8);
+                    pcm[i * 4 + 2] = (byte) v; pcm[i * 4 + 3] = (byte) (v >> 8);
+                }
+                int minBuf = AudioTrack.getMinBufferSize(AUDIO_RATE,
+                        AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                @SuppressWarnings("deprecation")
+                AudioTrack t = new AudioTrack(AudioManager.STREAM_MUSIC, AUDIO_RATE,
+                        AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT,
+                        Math.max(minBuf, pcm.length), AudioTrack.MODE_STREAM);
+                t.play();
+                t.write(pcm, 0, pcm.length);
+                Thread.sleep(1100);
+                t.stop(); t.release();
+                setStatus("Test tone done. Heard it = TV sound path OK 🦊");
+            } catch (Throwable e) {
+                setStatus("Test tone failed: " + e.getClass().getSimpleName()
+                        + ": " + e.getMessage());
+            }
+        }).start();
     }
     private void stopTvAudio() {
         tvAudioAlive = false;
@@ -1070,12 +1115,21 @@ public class MainActivity extends Activity {
             setStatus("Screen share permission denied.");
             return;
         }
-        // Foreground service first (required on Android 14+).
+        // Foreground service first AND actually foreground before
+        // getMediaProjection (Android 14+ order, PhoneCast-style).
         CastService.started = false;
         Intent svc = new Intent(this, CastService.class);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
         else startService(svc);
+        beginProjection(resultCode, data, 0);
+    }
 
+    private void beginProjection(final int resultCode, final Intent data, final int tries) {
+        if (!CastService.started && tries < 30) {
+            new Handler(Looper.getMainLooper()).postDelayed(
+                    () -> beginProjection(resultCode, data, tries + 1), 100);
+            return;
+        }
         MediaProjectionManager mpm =
                 (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         projection = mpm.getMediaProjection(resultCode, data);
@@ -1286,7 +1340,7 @@ public class MainActivity extends Activity {
                     ? (phoneSoundOff
                         ? "Audio capturing — phone mutes as soon as media audio is captured, sound comes from the TV. "
                         : "Audio capturing — sound on phone and TV. ")
-                    : "Video only (audio capture unavailable — allow Microphone permission for TV audio). "
+                    : "Video only (audio capture unavailable: " + audioError + "). "
                       + (phoneSoundOff ? "Phone muted. " : ""))
                 + "Tap Stop to end.");
 
@@ -1349,16 +1403,19 @@ public class MainActivity extends Activity {
      *  playback capture (some DRM/music apps) produce silence by design. */
     private void startAudioCapture() {
         audioCaptureActive = false;
-        if (Build.VERSION.SDK_INT < 29 || projection == null) return;
+        if (Build.VERSION.SDK_INT < 29) { audioError = "Android <10"; return; }
+        if (projection == null) { audioError = "no projection"; return; }
         if (checkSelfPermission("android.permission.RECORD_AUDIO")
-                != PackageManager.PERMISSION_GRANTED) return;
+                != PackageManager.PERMISSION_GRANTED) {
+            audioError = "RECORD_AUDIO not granted"; return;
+        }
+        audioError = "";
         try {
             AudioPlaybackCaptureConfiguration cfg =
                     new AudioPlaybackCaptureConfiguration.Builder(projection)
                             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                             .addMatchingUsage(AudioAttributes.USAGE_GAME)
                             .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                            .excludeUid(Process.myUid())
                             .build();
             int minBuf = AudioRecord.getMinBufferSize(AUDIO_RATE,
                     AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT);
@@ -1407,7 +1464,7 @@ public class MainActivity extends Activity {
                     }
                     if (audioGain > 1) applyGain(pcm, audioGain);
                     onCapturedPcm(pcm);
-                    byte[] pkt = encodeAdpcmPacket(pcm, left, right);
+                    byte[] pkt = pcm.clone(); // raw PCM, PhoneCast-style
                     if (!audioQueue.offer(pkt)) {
                         audioQueue.poll(); // drop oldest, stay live/synced
                         audioQueue.offer(pkt);
@@ -1422,6 +1479,9 @@ public class MainActivity extends Activity {
         } catch (Throwable e) {
             audioCaptureActive = false;
             audioRunning = false;
+            audioError = e.getClass().getSimpleName()
+                    + (e.getMessage() != null ? ": " + e.getMessage() : "");
+            android.util.Log.e("FoxyCast", "Audio capture unavailable", e);
             try { if (audioRecord != null) audioRecord.release(); } catch (Exception ignored) {}
             audioRecord = null;
         }
@@ -1576,7 +1636,7 @@ public class MainActivity extends Activity {
         if (receiverVersion < 3) { audioQueue.clear(); return; }
         byte[] pkt;
         int sent = 0;
-        while (sent < 10 && (pkt = audioQueue.poll()) != null) {
+        while (sent < 25 && (pkt = audioQueue.poll()) != null) {
             out.writeInt(pkt.length);
             out.writeInt(AUDIO_FLAG);
             out.writeLong(System.nanoTime() / 1000);

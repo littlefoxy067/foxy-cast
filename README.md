@@ -1,4 +1,4 @@
-# FoxyCast 🦊 — Phone + TV (v2.3)
+# FoxyCast 🦊 — Phone + TV (v2.4)
 
 Fast screen sharing on your own WiFi. **Two simple apps, no modes:**
 
@@ -31,7 +31,7 @@ you to tap Install; silent sideload updates are not possible).
 MediaProjection → VirtualDisplay → hardware H.264 (480p-class, dims aligned
 to 16, fixed 2 Mbps, v1 encoder/decoder format) → TCP local WiFi →
 hardware decoder → SurfaceView. Audio: AudioPlaybackCapture (Android 10+,
-RECORD_AUDIO, never mic) → ADPCM → TV AudioTrack; failure = video-only.
+RECORD_AUDIO, never mic) → raw PCM → TV AudioTrack; failure = video-only.
 DRM/opt-out apps (Spotify/Netflix class) show black/silent by Android design — test audio with a local video/music app or browser. Phone status tells you if audio was captured or silent; TV status shows 🔊 when non-silent audio arrives. TV app unmutes/raises its media volume if it was 0.
 
 ## Build
