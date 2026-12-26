@@ -1,6 +1,6 @@
 {
-  "versionCode": 11,
-  "versionName": "2.1",
-  "apkUrl": "https://github.com/littlefoxy067/foxy-cast/releases/download/v2.1/foxy-cast-tv.apk",
-  "notes": "FoxyCast TV v2.1 \u2014 touchpad/remote-control/Accessibility removed. Share + audio only."
+  "versionCode": 12,
+  "versionName": "2.2",
+  "apkUrl": "https://github.com/littlefoxy067/foxy-cast/releases/download/v2.2/foxy-cast-tv.apk",
+  "notes": "FoxyCast v2.2 \u2014 audio fix: mute only after audio heard + auto-unmute if mute kills capture, combined permission request, mic+projection service, TV unmute/volume/focus, silent-capture diagnostics."
 }

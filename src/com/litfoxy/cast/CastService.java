@@ -7,6 +7,7 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
@@ -55,7 +56,20 @@ public class CastService extends Service {
                 .setOngoing(true)
                 .build();
         if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+            // mediaProjection|microphone: AudioPlaybackCapture needs
+            // RECORD_AUDIO, and Android 14+ can silence background audio
+            // capture unless the FGS claims microphone too. Only claim it
+            // when the permission is actually granted (else SecurityException).
+            int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+            if (Build.VERSION.SDK_INT >= 30
+                    && checkSelfPermission("android.permission.RECORD_AUDIO")
+                            == PackageManager.PERMISSION_GRANTED)
+                type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            try {
+                startForeground(1, n, type);
+            } catch (Throwable e) {
+                startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+            }
         } else {
             startForeground(1, n);
         }

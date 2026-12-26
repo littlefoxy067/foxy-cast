@@ -117,6 +117,13 @@ public class MainActivity extends Activity {
     private final ArrayBlockingQueue<byte[]> audioQueue = new ArrayBlockingQueue<>(50);
     private boolean wasMusicMuted = false;
     private boolean weMutedMusic = false;
+    private int savedMusicVolume = -1;
+    private volatile boolean audioHeard = false;      // non-silent PCM captured
+    private volatile boolean audioSilentWarned = false;
+    private volatile boolean muteKilledAudio = false; // this ROM captures post-mute silence
+    private volatile long audioCaptureStartMs = 0;
+    private volatile long lastAudioHeardMs = 0;
+    private volatile boolean tvAudioHeard = false;
     private AudioTrack audioTrack;
     private final ArrayBlockingQueue<byte[]> tvAudioQueue = new ArrayBlockingQueue<>(50);
     private volatile boolean tvAudioAlive = false;
@@ -138,6 +145,7 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        try { setVolumeControlStream(AudioManager.STREAM_MUSIC); } catch (Throwable ignored) {}
 
         FrameLayout root = new FrameLayout(this);
         GradientDrawable bg = new GradientDrawable(
@@ -211,7 +219,8 @@ public class MainActivity extends Activity {
             phoneSoundBtn.setOnClickListener(v -> {
                 phoneSoundOff = !phoneSoundOff;
                 phoneSoundBtn.setText(phoneSoundLabel());
-                if (phoneSoundOff) applyPhoneMute(); else restorePhoneMute();
+                if (phoneSoundOff) { muteKilledAudio = false; maybeMutePhone(); }
+                else restorePhoneMute();
             });
             menu.addView(phoneSoundBtn);
 
@@ -793,6 +802,7 @@ public class MainActivity extends Activity {
             drain.start();
 
             tvAudioFailed = false;
+            tvAudioHeard = false;
             byte[] frame = new byte[512 * 1024];
             boolean dropUntilKeyframe = false;
             try {
@@ -851,17 +861,56 @@ public class MainActivity extends Activity {
     private void startTvAudio() {
         stopTvAudio();
         try {
+            // MXQ boxes often sit with STREAM_MUSIC muted / volume 0 (HDMI
+            // volume is separate on the TV itself). Unmute + raise if zero,
+            // take audio focus, max the track's own volume.
+            try {
+                AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                if (am != null) {
+                    if (am.isStreamMute(AudioManager.STREAM_MUSIC))
+                        am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                                AudioManager.ADJUST_UNMUTE, 0);
+                    int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                    if (max > 0 && am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0)
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC,
+                                Math.max(1, (max * 3) / 5), 0);
+                    am.requestAudioFocus(null, AudioManager.STREAM_MUSIC,
+                            AudioManager.AUDIOFOCUS_GAIN);
+                }
+            } catch (Throwable ignored) {}
             int minBuf = AudioTrack.getMinBufferSize(AUDIO_RATE,
                     AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
             int bufSize = Math.max(minBuf > 0 ? minBuf * 2 : 0, 16384);
-            // Legacy constructor on purpose: present on every Android,
-            // unlike Builder paths that crash spoofed/old TV boxes.
-            @SuppressWarnings("deprecation")
-            AudioTrack track0 = new AudioTrack(AudioManager.STREAM_MUSIC, AUDIO_RATE,
-                    AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT,
-                    bufSize, AudioTrack.MODE_STREAM);
-            if (track0.getState() != AudioTrack.STATE_INITIALIZED)
+            // Legacy constructor first: present on every Android, unlike
+            // Builder paths that crash spoofed/old TV boxes. Builder with
+            // USAGE_MEDIA as fallback if legacy won't initialise.
+            AudioTrack track0 = null;
+            try {
+                @SuppressWarnings("deprecation")
+                AudioTrack legacy = new AudioTrack(AudioManager.STREAM_MUSIC, AUDIO_RATE,
+                        AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT,
+                        bufSize, AudioTrack.MODE_STREAM);
+                if (legacy.getState() == AudioTrack.STATE_INITIALIZED) track0 = legacy;
+                else legacy.release();
+            } catch (Throwable ignored) {}
+            if (track0 == null && Build.VERSION.SDK_INT >= 23) {
+                track0 = new AudioTrack.Builder()
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                .build())
+                        .setAudioFormat(new AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(AUDIO_RATE)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                                .build())
+                        .setBufferSizeInBytes(bufSize)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build();
+            }
+            if (track0 == null || track0.getState() != AudioTrack.STATE_INITIALIZED)
                 throw new Exception("AudioTrack not initialized");
+            try { track0.setVolume(1.0f); } catch (Throwable ignored) {}
             audioTrack = track0;
             audioTrack.play();
             tvAudioQueue.clear();
@@ -880,7 +929,14 @@ public class MainActivity extends Activity {
                         }
                         if (first) { Thread.sleep(100); first = false; } // jitter/sync cushion
                         byte[] pcm = decodeAdpcmPacket(pkt);
-                        if (pcm != null) track.write(pcm, 0, pcm.length);
+                        if (pcm != null) {
+                            if (!tvAudioHeard && peakOf(pcm) > 200) {
+                                tvAudioHeard = true;
+                                setStatus("Receiving 🦊 🔊 audio on TV");
+                            }
+                            int wrote = track.write(pcm, 0, pcm.length);
+                            if (wrote < 0) throw new Exception("AudioTrack write " + wrote);
+                        }
                     } catch (Throwable e) { break; }
                 }
             });
@@ -913,17 +969,22 @@ public class MainActivity extends Activity {
         if (Flavor.IS_TV || running) return;
         pendingIp = ipField.getText().toString().trim();
         if (pendingIp.isEmpty()) { setStatus("Type the TV IP first, or tap Find TV."); return; }
-        if (Build.VERSION.SDK_INT >= 33) {
-            try { requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 7); }
-            catch (Exception ignored) {}
-        }
+        // ONE combined request: two back-to-back requestPermissions calls
+        // cancel each other on Android 13+, which silently lost
+        // RECORD_AUDIO (needed by AudioPlaybackCapture, not the mic) and
+        // made shares video-only. If denied we still share video-only.
+        java.util.ArrayList<String> need = new java.util.ArrayList<>();
         if (Build.VERSION.SDK_INT >= 29
                 && checkSelfPermission("android.permission.RECORD_AUDIO")
-                        != PackageManager.PERMISSION_GRANTED) {
-            // Needed by AudioPlaybackCapture (not the microphone). If denied
-            // we still share video-only.
+                        != PackageManager.PERMISSION_GRANTED)
+            need.add("android.permission.RECORD_AUDIO");
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                        != PackageManager.PERMISSION_GRANTED)
+            need.add("android.permission.POST_NOTIFICATIONS");
+        if (!need.isEmpty()) {
             try {
-                requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 43);
+                requestPermissions(need.toArray(new String[0]), 43);
                 return;
             } catch (Exception ignored) {}
         }
@@ -1159,8 +1220,8 @@ public class MainActivity extends Activity {
         if (!audioCaptureActive) startAudioCapture();
         setStatus("Sharing " + pendingW + "x" + pendingH + " to " + pendingIp + " 🦊\n"
                 + (audioCaptureActive
-                    ? (phoneSoundOff ? "Audio on TV, phone muted. " : "Audio on TV + phone. ")
-                    : "Video only (audio capture unavailable). ")
+                    ? "Audio capturing — play media, it should come from the TV. "
+                    : "Video only (audio capture unavailable — check RECORD_AUDIO permission). ")
                 + "Tap Stop to end.");
 
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -1251,7 +1312,12 @@ public class MainActivity extends Activity {
                 throw new Exception("AudioRecord not recording");
             audioCaptureActive = true;
             audioRunning = true;
+            audioHeard = false;
+            audioSilentWarned = false;
+            audioCaptureStartMs = System.currentTimeMillis();
+            lastAudioHeardMs = 0;
             audioQueue.clear();
+            ensurePhoneVolumeForCapture();
             audioThread = new Thread(() -> {
                 try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO); }
                 catch (Exception ignored) {}
@@ -1271,6 +1337,7 @@ public class MainActivity extends Activity {
                         }
                         break;
                     }
+                    onCapturedPcm(pcm);
                     byte[] pkt = encodeAdpcmPacket(pcm, left, right);
                     if (!audioQueue.offer(pkt)) {
                         audioQueue.poll(); // drop oldest, stay live/synced
@@ -1280,7 +1347,9 @@ public class MainActivity extends Activity {
             });
             audioThread.setDaemon(true);
             audioThread.start();
-            applyPhoneMute();
+            // Do NOT mute yet: some ROMs capture post-mute silence, so
+            // muting first = silent TV forever. onCapturedPcm mutes only
+            // after real audio is heard, and auto-unmutes if that kills it.
         } catch (Throwable e) {
             audioCaptureActive = false;
             audioRunning = false;
@@ -1296,12 +1365,79 @@ public class MainActivity extends Activity {
         audioRecord = null;
         audioQueue.clear();
         restorePhoneMute();
+        try {
+            if (savedMusicVolume >= 0) {
+                AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                if (am != null) am.setStreamVolume(AudioManager.STREAM_MUSIC,
+                        savedMusicVolume, 0);
+            }
+        } catch (Throwable ignored) {}
+        savedMusicVolume = -1;
+        audioHeard = false;
+    }
+    private static int peakOf(byte[] pcm) {
+        int peak = 0;
+        for (int i = 0; i + 1 < pcm.length; i += 2) {
+            int v = Math.abs((short) ((pcm[i] & 0xFF) | (pcm[i + 1] << 8)));
+            if (v > peak) peak = v;
+        }
+        return peak;
+    }
+    /** Runs on the capture thread for every 20ms PCM block. */
+    private void onCapturedPcm(byte[] pcm) {
+        long now = System.currentTimeMillis();
+        if (peakOf(pcm) > 200) {
+            lastAudioHeardMs = now;
+            if (!audioHeard) {
+                audioHeard = true;
+                setStatus("Sharing 🦊 🔊 audio captured — sending to TV");
+                maybeMutePhone();
+            }
+            return;
+        }
+        // Digital silence. Cases: nothing playing, app blocks capture
+        // (DRM/opt-out, silence by design), or our mute killed capture.
+        if (weMutedMusic && audioHeard && lastAudioHeardMs > 0
+                && now - lastAudioHeardMs > 2500) {
+            // Was hearing audio, muted, now exact silence: this ROM
+            // captures post-mute. Unmute for good this session.
+            muteKilledAudio = true;
+            phoneSoundOff = false;
+            restorePhoneMute();
+            runOnUiThread(() -> {
+                if (phoneSoundBtn != null) phoneSoundBtn.setText(phoneSoundLabel());
+            });
+            setStatus("Sharing 🦊 🔊 phone sound back ON — muting killed TV audio on this phone, so audio plays on both");
+        } else if (!audioHeard && !audioSilentWarned
+                && now - audioCaptureStartMs > 4000) {
+            audioSilentWarned = true;
+            setStatus("Sharing 🦊 🔇 no audio captured yet — play media in an app that allows capture (local video/music/browser). Spotify/Netflix/DRM apps block capture = silence by Android design");
+        }
+    }
+    private void maybeMutePhone() {
+        if (phoneSoundOff && audioHeard && !muteKilledAudio) applyPhoneMute();
+    }
+    /** Capture can be post-volume on some ROMs: volume 0 / muted phone =
+     *  silent capture. Raise to a sane level for the share, restore after. */
+    private void ensurePhoneVolumeForCapture() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+            if (savedMusicVolume < 0) savedMusicVolume = cur;
+            if (am.isStreamMute(AudioManager.STREAM_MUSIC) && !weMutedMusic)
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                        AudioManager.ADJUST_UNMUTE, 0);
+            if (max > 0 && cur < Math.max(1, max / 4))
+                am.setStreamVolume(AudioManager.STREAM_MUSIC,
+                        Math.max(1, max / 2), 0);
+        } catch (Throwable ignored) {}
     }
     /** Mute phone media stream so sound comes from the TV only. Stream-mute
-     *  (not volume 0); restored on stop/toggle. Note: a few OEM ROMs capture
-     *  post-mute silence — the Phone sound toggle is the escape hatch. */
+     *  (not volume 0); restored on stop/toggle. Only after audio is heard. */
     private void applyPhoneMute() {
-        if (!phoneSoundOff || !audioCaptureActive || weMutedMusic) return;
+        if (!phoneSoundOff || !audioCaptureActive || weMutedMusic || muteKilledAudio) return;
         try {
             AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
             if (am == null) return;
