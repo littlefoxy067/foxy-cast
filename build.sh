@@ -27,7 +27,8 @@ rm -rf build && mkdir -p build/classes build/dex build/res
 javac -encoding UTF-8 -source 17 -target 17 -cp "$ANDROID_JAR" \
   -d build/classes \
   src/com/litfoxy/cast/MainActivity.java \
-  src/com/litfoxy/cast/CastService.java
+  src/com/litfoxy/cast/CastService.java \
+  src/com/litfoxy/cast/UpdateProvider.java
 
 "$BT/d8" --lib "$ANDROID_JAR" --min-api 23 \
   --output build/dex \
@@ -46,6 +47,6 @@ fi
   --key-pass pass:android --out foxy-cast.apk build/aligned.apk
 
 "$BT/apksigner" verify --verbose foxy-cast.apk
-"$BT/aapt2" dump badging foxy-cast.apk | head -8
+"$BT/aapt2" dump badging foxy-cast.apk > build/badging.txt; head -8 build/badging.txt
 ls -lh foxy-cast.apk
 sha256sum foxy-cast.apk

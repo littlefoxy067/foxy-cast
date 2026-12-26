@@ -1,0 +1,6 @@
+{
+  "versionCode": 2,
+  "versionName": "1.1",
+  "apkUrl": "https://github.com/littlefoxy067/foxy-cast/releases/download/v1.1/foxy-cast-v1.1.apk",
+  "notes": "480p adaptive bitrate, auto-reconnect, keepalive, in-app updater."
+}
